@@ -1,0 +1,285 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::document::{Document, LineEnding, TextEncoding};
+
+/// Persisted UI preferences saved alongside open tabs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub word_wrap: bool,
+    pub dark_mode: bool,
+    pub font_size: f32,
+    pub show_line_numbers: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            word_wrap: false,
+            dark_mode: true,
+            font_size: 14.0,
+            show_line_numbers: true,
+        }
+    }
+}
+
+/// Serialized representation of a single open tab.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionTab {
+    pub id: u64,
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub backup_filename: Option<String>,
+    pub is_dirty: bool,
+    pub line_ending: LineEnding,
+    pub encoding: TextEncoding,
+    pub language: String,
+    pub cursor_char_index: usize,
+}
+
+/// Full persisted Notepad++-style session snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionState {
+    pub active_tab: usize,
+    pub next_tab_id: u64,
+    pub next_untitled_number: usize,
+    pub settings: AppSettings,
+    pub tabs: Vec<SessionTab>,
+}
+
+/// Restored application state loaded from disk on startup.
+#[derive(Debug)]
+pub struct RestoredSession {
+    pub documents: Vec<Document>,
+    pub active_tab: usize,
+    pub next_tab_id: u64,
+    pub next_untitled_number: usize,
+    pub settings: AppSettings,
+}
+
+/// Manages session persistence and scratchpad backups in a dedicated directory.
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    root_dir: PathBuf,
+}
+
+impl SessionStore {
+    /// Creates a `SessionStore` using the platform-standard application data directory.
+    pub fn default_location() -> Self {
+        let root_dir = ProjectDirs::from("io", "rustpad", "rustpad")
+            .map(|dirs| dirs.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".rustpad_session"));
+        Self { root_dir }
+    }
+
+    /// Creates a `SessionStore` rooted at a specific directory (useful for tests or portable mode).
+    pub fn with_root(root_dir: PathBuf) -> Self {
+        Self { root_dir }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    fn session_file(&self) -> PathBuf {
+        self.root_dir.join("session.json")
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.root_dir.join("backups")
+    }
+
+    /// Saves all open tabs (including unsaved scratchpads and dirty edits) atomically.
+    pub fn save(
+        &self,
+        documents: &[Document],
+        active_tab: usize,
+        next_tab_id: u64,
+        next_untitled_number: usize,
+        settings: &AppSettings,
+    ) -> io::Result<()> {
+        let backups_dir = self.backups_dir();
+        fs::create_dir_all(&backups_dir)?;
+
+        let mut session_tabs = Vec::with_capacity(documents.len());
+        let mut active_backups = Vec::new();
+
+        for doc in documents {
+            let backup_filename = if doc.needs_backup() {
+                let filename = format!("tab_{}.txt", doc.id);
+                let backup_path = backups_dir.join(&filename);
+                atomic_write(&backup_path, doc.content.as_bytes())?;
+                active_backups.push(filename.clone());
+                Some(filename)
+            } else {
+                None
+            };
+
+            session_tabs.push(SessionTab {
+                id: doc.id,
+                title: doc.title.clone(),
+                path: doc.path.clone(),
+                backup_filename,
+                is_dirty: doc.is_dirty,
+                line_ending: doc.line_ending,
+                encoding: doc.encoding,
+                language: doc.language.clone(),
+                cursor_char_index: doc.cursor_char_index,
+            });
+        }
+
+        // Prune stale backup files from closed or saved tabs.
+        if let Ok(entries) = fs::read_dir(&backups_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".txt") && !active_backups.contains(&name) {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        let state = SessionState {
+            active_tab: active_tab.min(documents.len().saturating_sub(1)),
+            next_tab_id,
+            next_untitled_number,
+            settings: settings.clone(),
+            tabs: session_tabs,
+        };
+
+        let json = serde_json::to_string_pretty(&state)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        atomic_write(&self.session_file(), json.as_bytes())?;
+        Ok(())
+    }
+
+    /// Loads the previous session, restoring both unsaved scratchpads and disk-backed files.
+    pub fn load(&self) -> Option<RestoredSession> {
+        let raw = fs::read_to_string(self.session_file()).ok()?;
+        let state: SessionState = serde_json::from_str(&raw).ok()?;
+
+        let backups_dir = self.backups_dir();
+        let mut documents = Vec::new();
+
+        for tab in state.tabs {
+            let content = if let Some(ref backup_name) = tab.backup_filename {
+                fs::read_to_string(backups_dir.join(backup_name)).ok()
+            } else if let Some(ref disk_path) = tab.path {
+                Document::open_from_path(tab.id, disk_path.clone(), tab.language.clone())
+                    .ok()
+                    .map(|d| d.content)
+            } else {
+                Some(String::new())
+            };
+
+            let Some(content) = content else {
+                // Skip files that were deleted externally while clean.
+                continue;
+            };
+
+            let char_len = content.chars().count();
+            documents.push(Document {
+                id: tab.id,
+                title: tab.title,
+                path: tab.path,
+                content,
+                is_dirty: tab.is_dirty,
+                line_ending: tab.line_ending,
+                encoding: tab.encoding,
+                language: tab.language,
+                cursor_char_index: tab.cursor_char_index.min(char_len),
+                selection_char_range: None,
+            });
+        }
+
+        if documents.is_empty() {
+            return None;
+        }
+
+        let active_tab = state.active_tab.min(documents.len().saturating_sub(1));
+        let max_id = documents.iter().map(|d| d.id).max().unwrap_or(0);
+
+        Some(RestoredSession {
+            documents,
+            active_tab,
+            next_tab_id: state.next_tab_id.max(max_id + 1),
+            next_untitled_number: state.next_untitled_number.max(1),
+            settings: state.settings,
+        })
+    }
+}
+
+/// Writes to a temporary sibling file then renames into place to prevent partial/corrupt writes.
+fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn saves_and_restores_unsaved_scratchpads_and_disk_files() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::with_root(dir.path().join("session"));
+
+        // 1. Unsaved scratchpad with text (classic Notepad++ behavior!)
+        let mut scratch = Document::new_untitled(1, 1);
+        scratch.content = "Quick meeting notes:\n- Ship rustpad MVP".to_owned();
+        scratch.cursor_char_index = 12;
+
+        // 2. Clean disk-backed file
+        let disk_path = dir.path().join("hello.rs");
+        fs::write(&disk_path, "fn main() {}\n").unwrap();
+        let disk_doc =
+            Document::open_from_path(2, disk_path.clone(), "Rust".to_owned()).unwrap();
+
+        // 3. Modified disk-backed file (unsaved edits should survive restart)
+        let dirty_path = dir.path().join("notes.md");
+        fs::write(&dirty_path, "# Original\n").unwrap();
+        let mut dirty_doc =
+            Document::open_from_path(3, dirty_path.clone(), "Markdown".to_owned()).unwrap();
+        dirty_doc.content = "# Original\nUpdated in memory!".to_owned();
+        dirty_doc.is_dirty = true;
+
+        let settings = AppSettings {
+            word_wrap: true,
+            dark_mode: false,
+            font_size: 16.0,
+            show_line_numbers: true,
+        };
+
+        store
+            .save(&[scratch, disk_doc, dirty_doc], 2, 4, 2, &settings)
+            .unwrap();
+
+        let restored = store.load().expect("session should restore");
+        assert_eq!(restored.documents.len(), 3);
+        assert_eq!(restored.active_tab, 2);
+        assert_eq!(restored.next_tab_id, 4);
+        assert!(restored.settings.word_wrap);
+        assert!(!restored.settings.dark_mode);
+        assert_eq!(restored.settings.font_size, 16.0);
+
+        assert_eq!(
+            restored.documents[0].content,
+            "Quick meeting notes:\n- Ship rustpad MVP"
+        );
+        assert_eq!(restored.documents[0].cursor_char_index, 12);
+        assert_eq!(restored.documents[1].content, "fn main() {}\n");
+        assert_eq!(restored.documents[1].language, "Rust");
+        assert_eq!(
+            restored.documents[2].content,
+            "# Original\nUpdated in memory!"
+        );
+        assert!(restored.documents[2].is_dirty);
+    }
+}

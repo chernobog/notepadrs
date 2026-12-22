@@ -1,0 +1,398 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+use egui::text::LayoutJob;
+use egui::{Color32, FontId, TextFormat};
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{FontStyle, ThemeSet};
+use syntect::parsing::SyntaxSet;
+use syntect::util::LinesWithEndings;
+
+use crate::search::SearchMatch;
+
+/// Key used to memoize highlighted `LayoutJob` output across frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CacheKey {
+    text_hash: u64,
+    text_len: usize,
+    language: String,
+    dark_mode: bool,
+    font_size_bits: u32,
+    wrap_width_bits: u32,
+    matches_hash: u64,
+    active_match: Option<usize>,
+}
+
+/// Syntax highlighting engine backed by `syntect` with single-entry frame memoization.
+pub struct SyntaxHighlighter {
+    syntax_set: SyntaxSet,
+    theme_set: ThemeSet,
+    languages: Vec<String>,
+    cache: Option<(CacheKey, LayoutJob)>,
+}
+
+impl Default for SyntaxHighlighter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyntaxHighlighter {
+    pub fn new() -> Self {
+        let syntax_set = SyntaxSet::load_defaults_newlines();
+        let theme_set = ThemeSet::load_defaults();
+
+        let mut names: Vec<String> = syntax_set
+            .syntaxes()
+            .iter()
+            .map(|s| s.name.clone())
+            .filter(|n| n != "Plain Text")
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+
+        let mut languages = Vec::with_capacity(names.len() + 1);
+        languages.push("Plain Text".to_owned());
+        languages.extend(names);
+
+        Self {
+            syntax_set,
+            theme_set,
+            languages,
+            cache: None,
+        }
+    }
+
+    /// Returns all available syntax language names, starting with `"Plain Text"`.
+    pub fn languages(&self) -> &[String] {
+        &self.languages
+    }
+
+    /// Auto-detects a syntax language name from file path extension/filename or first line (shebang).
+    pub fn detect_language(&self, path: Option<&Path>, first_line: &str) -> String {
+        if let Some(p) = path {
+            if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                let lower = ext.to_ascii_lowercase();
+                // Map common extensions whose names may not be in syntect's default bundle.
+                let lookup_ext = match lower.as_str() {
+                    "ts" | "tsx" | "mts" | "cts" | "mjs" | "cjs" => "js",
+                    "jsx" => "js",
+                    "toml" | "cfg" | "conf" => "ini",
+                    "jsonl" | "jsonc" => "json",
+                    "txt" | "log" => return "Plain Text".to_owned(),
+                    other => other,
+                };
+                if let Some(syntax) = self.syntax_set.find_syntax_by_extension(lookup_ext) {
+                    return syntax.name.clone();
+                }
+            }
+
+            if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
+                if let Some(syntax) = self.syntax_set.find_syntax_by_extension(file_name) {
+                    return syntax.name.clone();
+                }
+            }
+        }
+
+        if !first_line.trim().is_empty() {
+            if let Some(syntax) = self.syntax_set.find_syntax_by_first_line(first_line) {
+                return syntax.name.clone();
+            }
+        }
+
+        "Plain Text".to_owned()
+    }
+
+    /// Builds (or returns a cached) `egui::text::LayoutJob` with syntax colors and search highlights.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_job(
+        &mut self,
+        text: &str,
+        language: &str,
+        dark_mode: bool,
+        font_size: f32,
+        wrap_width: f32,
+        matches: &[SearchMatch],
+        active_match: Option<usize>,
+    ) -> LayoutJob {
+        let key = CacheKey {
+            text_hash: hash_str(text),
+            text_len: text.len(),
+            language: language.to_owned(),
+            dark_mode,
+            font_size_bits: font_size.to_bits(),
+            wrap_width_bits: wrap_width.to_bits(),
+            matches_hash: hash_matches(matches),
+            active_match,
+        };
+
+        if let Some((cached_key, cached_job)) = &self.cache {
+            if *cached_key == key {
+                return cached_job.clone();
+            }
+        }
+
+        let job = self.compute_layout_job(
+            text,
+            language,
+            dark_mode,
+            font_size,
+            wrap_width,
+            matches,
+            active_match,
+        );
+        self.cache = Some((key, job.clone()));
+        job
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_layout_job(
+        &self,
+        text: &str,
+        language: &str,
+        dark_mode: bool,
+        font_size: f32,
+        wrap_width: f32,
+        matches: &[SearchMatch],
+        active_match: Option<usize>,
+    ) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap_width;
+
+        let font_id = FontId::monospace(font_size);
+        let default_fg = if dark_mode {
+            Color32::from_rgb(220, 224, 232)
+        } else {
+            Color32::from_rgb(32, 36, 44)
+        };
+
+        if text.is_empty() {
+            return job;
+        }
+
+        // Fast path for Plain Text or very large documents (>500 KB) to keep typing responsive.
+        let use_plain = language == "Plain Text" || text.len() > 512 * 1024;
+        if use_plain {
+            append_with_search_highlights(
+                &mut job,
+                text,
+                0,
+                TextFormat::simple(font_id, default_fg),
+                dark_mode,
+                matches,
+                active_match,
+            );
+            return job;
+        }
+
+        let syntax = self
+            .syntax_set
+            .find_syntax_by_name(language)
+            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
+
+        let theme_name = if dark_mode {
+            "base16-ocean.dark"
+        } else {
+            "InspiredGitHub"
+        };
+        let theme = self
+            .theme_set
+            .themes
+            .get(theme_name)
+            .or_else(|| self.theme_set.themes.values().next())
+            .expect("syntect default themes should not be empty");
+
+        let mut highlighter = HighlightLines::new(syntax, theme);
+        let mut byte_offset = 0usize;
+
+        for line in LinesWithEndings::from(text) {
+            match highlighter.highlight_line(line, &self.syntax_set) {
+                Ok(ranges) => {
+                    for (style, slice) in ranges {
+                        let fg = Color32::from_rgb(
+                            style.foreground.r,
+                            style.foreground.g,
+                            style.foreground.b,
+                        );
+                        let mut format = TextFormat {
+                            font_id: font_id.clone(),
+                            color: fg,
+                            ..Default::default()
+                        };
+                        if style.font_style.contains(FontStyle::ITALIC) {
+                            format.italics = true;
+                        }
+                        if style.font_style.contains(FontStyle::UNDERLINE) {
+                            format.underline = egui::Stroke::new(1.0, fg);
+                        }
+
+                        append_with_search_highlights(
+                            &mut job,
+                            slice,
+                            byte_offset,
+                            format,
+                            dark_mode,
+                            matches,
+                            active_match,
+                        );
+                        byte_offset += slice.len();
+                    }
+                }
+                Err(_) => {
+                    append_with_search_highlights(
+                        &mut job,
+                        line,
+                        byte_offset,
+                        TextFormat::simple(font_id.clone(), default_fg),
+                        dark_mode,
+                        matches,
+                        active_match,
+                    );
+                    byte_offset += line.len();
+                }
+            }
+        }
+
+        job
+    }
+}
+
+/// Appends `slice` (starting at `slice_byte_start` in the full document) to `job`,
+/// splitting it around any overlapping search matches so highlights appear cleanly over syntax tokens.
+fn append_with_search_highlights(
+    job: &mut LayoutJob,
+    slice: &str,
+    slice_byte_start: usize,
+    base_format: TextFormat,
+    dark_mode: bool,
+    matches: &[SearchMatch],
+    active_match: Option<usize>,
+) {
+    if slice.is_empty() {
+        return;
+    }
+
+    if matches.is_empty() {
+        job.append(slice, 0.0, base_format);
+        return;
+    }
+
+    let slice_byte_end = slice_byte_start + slice.len();
+
+    // Binary search for the first match that could overlap [slice_byte_start, slice_byte_end).
+    let first_idx = matches.partition_point(|m| m.byte_end <= slice_byte_start);
+    if first_idx >= matches.len() || matches[first_idx].byte_start >= slice_byte_end {
+        job.append(slice, 0.0, base_format);
+        return;
+    }
+
+    let match_bg = if dark_mode {
+        Color32::from_rgba_unmultiplied(235, 195, 50, 75)
+    } else {
+        Color32::from_rgb(255, 240, 145)
+    };
+    let active_bg = if dark_mode {
+        Color32::from_rgba_unmultiplied(255, 140, 40, 150)
+    } else {
+        Color32::from_rgb(255, 180, 70)
+    };
+
+    let mut cursor = slice_byte_start;
+    for (offset, m) in matches[first_idx..].iter().enumerate() {
+        if m.byte_start >= slice_byte_end {
+            break;
+        }
+        let match_idx = first_idx + offset;
+
+        let overlap_start = m.byte_start.max(cursor);
+        let overlap_end = m.byte_end.min(slice_byte_end);
+
+        if overlap_start > cursor {
+            let plain = &slice[(cursor - slice_byte_start)..(overlap_start - slice_byte_start)];
+            job.append(plain, 0.0, base_format.clone());
+        }
+
+        if overlap_end > overlap_start {
+            let highlighted =
+                &slice[(overlap_start - slice_byte_start)..(overlap_end - slice_byte_start)];
+            let mut fmt = base_format.clone();
+            fmt.background = if active_match == Some(match_idx) {
+                active_bg
+            } else {
+                match_bg
+            };
+            job.append(highlighted, 0.0, fmt);
+            cursor = overlap_end;
+        }
+    }
+
+    if cursor < slice_byte_end {
+        let tail = &slice[(cursor - slice_byte_start)..];
+        job.append(tail, 0.0, base_format);
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_matches(matches: &[SearchMatch]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    matches.len().hash(&mut hasher);
+    for m in matches {
+        m.byte_start.hash(&mut hasher);
+        m.byte_end.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::{find_all, SearchOptions};
+
+    #[test]
+    fn detects_languages_from_extensions_and_shebang() {
+        let hl = SyntaxHighlighter::new();
+        assert_eq!(hl.detect_language(Some(Path::new("main.rs")), ""), "Rust");
+        assert_eq!(
+            hl.detect_language(Some(Path::new("app.py")), ""),
+            "Python"
+        );
+        assert_eq!(
+            hl.detect_language(Some(Path::new("readme.md")), ""),
+            "Markdown"
+        );
+        assert_eq!(
+            hl.detect_language(Some(Path::new("notes.txt")), ""),
+            "Plain Text"
+        );
+        assert_eq!(
+            hl.detect_language(None, "#!/usr/bin/env python3\nprint('hi')"),
+            "Python"
+        );
+    }
+
+    #[test]
+    fn layout_job_preserves_full_text_with_syntax_and_search_highlights() {
+        let mut hl = SyntaxHighlighter::new();
+        let src = "fn main() {\n    println!(\"hello rust\");\n}\n";
+        let res = find_all(
+            src,
+            &SearchOptions {
+                query: "rust".to_owned(),
+                ..Default::default()
+            },
+        );
+        let job = hl.layout_job(src, "Rust", true, 14.0, f32::INFINITY, &res.matches, Some(0));
+        assert_eq!(job.text, src);
+        assert!(job.sections.len() > 1);
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.background != Color32::TRANSPARENT));
+    }
+}

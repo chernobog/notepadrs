@@ -1,0 +1,28 @@
+[package]
+name = "rustpad"
+version = "0.1.0"
+edition = "2021"
+description = "A fast, cross-platform, Notepad++-inspired note and text editor written in Rust"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+egui = "0.38"
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+rfd = "0.18"
+directories = "6.0"
+regex = "1.13"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+encoding_rs = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

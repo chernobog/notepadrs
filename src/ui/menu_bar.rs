@@ -1,0 +1,235 @@
+use egui::Ui;
+
+use crate::document::{LineEnding, TextEncoding};
+use crate::ui::RustpadApp;
+
+/// Actions triggered from the top menu bar so mutations happen cleanly after menu rendering.
+#[derive(Debug, Clone)]
+pub enum MenuAction {
+    NewTab,
+    OpenFiles,
+    Save,
+    SaveAs,
+    SaveAll,
+    CloseActiveTab,
+    CloseAllTabs,
+    Exit,
+    TrimTrailingWhitespace,
+    DuplicateCurrentLine,
+    OpenFind,
+    OpenReplace,
+    FindNext,
+    FindPrev,
+    OpenGotoLine,
+    ToggleWordWrap,
+    ToggleLineNumbers,
+    ToggleDarkMode,
+    ZoomIn,
+    ZoomOut,
+    ResetZoom,
+    SetLineEnding(LineEnding),
+    SetEncoding(TextEncoding),
+    SetLanguage(String),
+}
+
+pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
+    let mut action = None;
+
+    let active_line_ending = app.active_doc().line_ending;
+    let active_encoding = app.active_doc().encoding;
+    let active_language = app.active_doc().language.clone();
+    let word_wrap = app.settings.word_wrap;
+    let show_line_numbers = app.settings.show_line_numbers;
+    let dark_mode = app.settings.dark_mode;
+
+    egui::MenuBar::new().ui(ui, |ui| {
+        ui.menu_button("File", |ui| {
+            if ui
+                .add(egui::Button::new("New").shortcut_text("Ctrl+N"))
+                .clicked()
+            {
+                action = Some(MenuAction::NewTab);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Open...").shortcut_text("Ctrl+O"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenFiles);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Save").shortcut_text("Ctrl+S"))
+                .clicked()
+            {
+                action = Some(MenuAction::Save);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Save As...").shortcut_text("Ctrl+Shift+S"))
+                .clicked()
+            {
+                action = Some(MenuAction::SaveAs);
+                ui.close();
+            }
+            if ui.button("Save All").clicked() {
+                action = Some(MenuAction::SaveAll);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Close Tab").shortcut_text("Ctrl+W"))
+                .clicked()
+            {
+                action = Some(MenuAction::CloseActiveTab);
+                ui.close();
+            }
+            if ui.button("Close All Tabs").clicked() {
+                action = Some(MenuAction::CloseAllTabs);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("Exit").clicked() {
+                action = Some(MenuAction::Exit);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Edit", |ui| {
+            if ui
+                .add(egui::Button::new("Duplicate Current Line").shortcut_text("Ctrl+D"))
+                .clicked()
+            {
+                action = Some(MenuAction::DuplicateCurrentLine);
+                ui.close();
+            }
+            if ui.button("Trim Trailing Whitespace").clicked() {
+                action = Some(MenuAction::TrimTrailingWhitespace);
+                ui.close();
+            }
+            ui.separator();
+            ui.menu_button("EOL Conversion", |ui| {
+                for &le in LineEnding::all() {
+                    if ui
+                        .selectable_label(active_line_ending == le, le.label())
+                        .clicked()
+                    {
+                        action = Some(MenuAction::SetLineEnding(le));
+                        ui.close();
+                    }
+                }
+            });
+        });
+
+        ui.menu_button("Search", |ui| {
+            if ui
+                .add(egui::Button::new("Find...").shortcut_text("Ctrl+F"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenFind);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Replace...").shortcut_text("Ctrl+H"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenReplace);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Find Next").shortcut_text("F3"))
+                .clicked()
+            {
+                action = Some(MenuAction::FindNext);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Find Previous").shortcut_text("Shift+F3"))
+                .clicked()
+            {
+                action = Some(MenuAction::FindPrev);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Go to Line...").shortcut_text("Ctrl+G"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenGotoLine);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("View", |ui| {
+            let mut wrap = word_wrap;
+            if ui.checkbox(&mut wrap, "Word Wrap (Alt+Z)").changed() {
+                action = Some(MenuAction::ToggleWordWrap);
+                ui.close();
+            }
+            let mut line_nums = show_line_numbers;
+            if ui.checkbox(&mut line_nums, "Show Line Numbers").changed() {
+                action = Some(MenuAction::ToggleLineNumbers);
+                ui.close();
+            }
+            let mut dark = dark_mode;
+            if ui.checkbox(&mut dark, "Dark Theme").changed() {
+                action = Some(MenuAction::ToggleDarkMode);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Zoom In").shortcut_text("Ctrl++"))
+                .clicked()
+            {
+                action = Some(MenuAction::ZoomIn);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                .clicked()
+            {
+                action = Some(MenuAction::ZoomOut);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Restore Default Zoom").shortcut_text("Ctrl+0"))
+                .clicked()
+            {
+                action = Some(MenuAction::ResetZoom);
+                ui.close();
+            }
+        });
+
+        ui.menu_button("Encoding", |ui| {
+            for &enc in TextEncoding::all() {
+                if ui
+                    .selectable_label(active_encoding == enc, enc.label())
+                    .clicked()
+                {
+                    action = Some(MenuAction::SetEncoding(enc));
+                    ui.close();
+                }
+            }
+        });
+
+        ui.menu_button("Language", |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(360.0)
+                .show(ui, |ui| {
+                    for lang in app.highlighter.languages() {
+                        if ui
+                            .selectable_label(active_language == *lang, lang)
+                            .clicked()
+                        {
+                            action = Some(MenuAction::SetLanguage(lang.clone()));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    });
+
+    action
+}
