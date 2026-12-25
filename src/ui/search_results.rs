@@ -231,7 +231,7 @@ pub fn show_search_results_panel(
             let text_color = ui.visuals().text_color();
 
             egui::ScrollArea::vertical()
-                .id_salt("rustpad_search_results_scroll")
+                .id_salt("notepadrs_search_results_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (group_idx, (target, hits)) in groups.into_iter().enumerate() {

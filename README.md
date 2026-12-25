@@ -1,6 +1,6 @@
-# Rustpad
+# NotepadRS
 
-A fast, lightweight, cross-platform, Notepad++-inspired note and text editor written in pure Rust with [`egui`](https://github.com/emilk/egui) / `eframe`, [`syntect`](https://github.com/trishume/syntect), and [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark).
+A fast, lightweight, cross-platform evolution of **Notepad++** written in pure Rust with [`egui`](https://github.com/emilk/egui) / `eframe`, [`syntect`](https://github.com/trishume/syntect), and [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark).
 
 ## Features
 

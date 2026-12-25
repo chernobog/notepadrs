@@ -1,7 +1,7 @@
 use egui::Ui;
 
 use crate::document::{LineEnding, TextEncoding};
-use crate::ui::RustpadApp;
+use crate::ui::NotepadRsApp;
 
 /// Actions triggered from the top menu bar so mutations happen cleanly after menu rendering.
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub enum MenuAction {
     SetLanguage(String),
 }
 
-pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
+pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> {
     let mut action = None;
 
     let active_line_ending = app.active_doc().line_ending;

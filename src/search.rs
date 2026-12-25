@@ -566,7 +566,7 @@ mod tests {
 
     #[test]
     fn case_insensitive_and_whole_word_search() {
-        let text = "Rust rustpad RUST_lang rust";
+        let text = "Rust rustfmt RUST_lang rust";
         let mut opts = SearchOptions {
             query: "rust".to_owned(),
             ..Default::default()
@@ -658,15 +658,15 @@ mod tests {
     #[test]
     fn search_in_files_respects_filter_and_skips_binary_and_ignored_dirs() {
         let dir = tempdir().unwrap();
-        fs::write(dir.path().join("notes.md"), "# Todo\nBuild rustpad\n").unwrap();
-        fs::write(dir.path().join("lib.rs"), "// rustpad core\n").unwrap();
-        fs::write(dir.path().join("binary.bin"), b"\0\x01rustpad\0").unwrap();
+        fs::write(dir.path().join("notes.md"), "# Todo\nBuild notepadrs\n").unwrap();
+        fs::write(dir.path().join("lib.rs"), "// notepadrs core\n").unwrap();
+        fs::write(dir.path().join("binary.bin"), b"\0\x01notepadrs\0").unwrap();
         fs::create_dir(dir.path().join("target")).unwrap();
-        fs::write(dir.path().join("target/ignored.rs"), "rustpad").unwrap();
+        fs::write(dir.path().join("target/ignored.rs"), "notepadrs").unwrap();
 
         let opts = FindInFilesOptions {
             search: SearchOptions {
-                query: "rustpad".to_owned(),
+                query: "notepadrs".to_owned(),
                 ..Default::default()
             },
             directory: dir.path().to_path_buf(),

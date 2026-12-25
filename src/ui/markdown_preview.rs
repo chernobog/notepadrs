@@ -64,7 +64,7 @@ pub fn show_markdown_preview(
     };
 
     egui::ScrollArea::vertical()
-        .id_salt("rustpad_markdown_preview_scroll")
+        .id_salt("notepadrs_markdown_preview_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             Frame::new()

@@ -279,7 +279,7 @@ mod tests {
         let exact = fuzzy_score("mod", "src/ui/mod.rs").unwrap();
         let scattered = fuzzy_score("mod", "my_other_doc.txt").unwrap();
         assert!(exact > scattered);
-        assert!(fuzzy_score("xyz", "rustpad.rs").is_none());
+        assert!(fuzzy_score("xyz", "notepadrs.rs").is_none());
         assert_eq!(fuzzy_score("", "anything.md"), Some(0));
     }
 }

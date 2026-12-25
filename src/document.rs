@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn round_trip_encodings_and_line_endings() {
-        let sample = "Hello, Rustpad!\nLine 2: café\nLine 3";
+        let sample = "Hello, NotepadRS!\nLine 2: café\nLine 3";
 
         for encoding in TextEncoding::all() {
             for le in LineEnding::all() {

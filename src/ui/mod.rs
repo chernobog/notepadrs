@@ -49,7 +49,7 @@ pub enum EditorPane {
     Right,
 }
 
-pub struct RustpadApp {
+pub struct NotepadRsApp {
     pub documents: Vec<Document>,
     pub active_tab: usize,
     pub split_tab: Option<usize>,
@@ -78,7 +78,7 @@ pub struct RustpadApp {
     applied_dark_mode: Option<bool>,
 }
 
-impl RustpadApp {
+impl NotepadRsApp {
     /// Initializes the app, restoring any previous Notepad++-style session and opening CLI files.
     pub fn new(initial_files: Vec<PathBuf>, session_store: SessionStore) -> Self {
         let highlighter = SyntaxHighlighter::new();
@@ -1087,7 +1087,7 @@ impl RustpadApp {
 
         let doc = self.active_doc();
         let prefix = if doc.is_dirty { "*" } else { "" };
-        let title = format!("{prefix}{} - Rustpad", doc.title);
+        let title = format!("{prefix}{} - NotepadRS", doc.title);
         if title != self.last_window_title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.last_window_title = title;
@@ -1095,7 +1095,7 @@ impl RustpadApp {
     }
 }
 
-impl eframe::App for RustpadApp {
+impl eframe::App for NotepadRsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1105,7 +1105,7 @@ impl eframe::App for RustpadApp {
         self.maybe_autosave_session();
 
         // 1. Top Menu Bar
-        let menu_action = egui::Panel::top("rustpad_menu_bar")
+        let menu_action = egui::Panel::top("notepadrs_menu_bar")
             .show(ui, |ui| show_menu_bar(self, ui))
             .inner;
         if let Some(action) = menu_action {
@@ -1118,7 +1118,7 @@ impl eframe::App for RustpadApp {
         } else {
             None
         };
-        let tab_action = egui::Panel::top("rustpad_tab_bar")
+        let tab_action = egui::Panel::top("notepadrs_tab_bar")
             .show(ui, |ui| {
                 show_tab_bar(
                     &self.documents,
@@ -1155,7 +1155,7 @@ impl eframe::App for RustpadApp {
 
         // 3. Dockable Find / Replace Bar
         if self.find_state.open {
-            let find_action = egui::Panel::top("rustpad_find_bar")
+            let find_action = egui::Panel::top("notepadrs_find_bar")
                 .show(ui, |ui| show_find_bar(&mut self.find_state, ui))
                 .inner;
             if let Some(action) = find_action {
@@ -1181,7 +1181,7 @@ impl eframe::App for RustpadApp {
         let sidebar_open = self.settings.show_sidebar;
         let split_view = self.settings.split_view;
         let markdown_preview = self.settings.markdown_preview;
-        let status_action = egui::Panel::bottom("rustpad_status_bar")
+        let status_action = egui::Panel::bottom("notepadrs_status_bar")
             .show(ui, |ui| {
                 show_status_bar(
                     self.active_doc(),
@@ -1214,7 +1214,7 @@ impl eframe::App for RustpadApp {
         if self.search_results.open {
             let ws_root = self.settings.workspace_root.clone();
             let dark_mode = self.settings.dark_mode;
-            let search_action = egui::Panel::bottom("rustpad_search_results")
+            let search_action = egui::Panel::bottom("notepadrs_search_results")
                 .resizable(true)
                 .default_size(210.0)
                 .min_size(110.0)
@@ -1245,7 +1245,7 @@ impl eframe::App for RustpadApp {
         if self.settings.show_sidebar {
             let dark_mode = self.settings.dark_mode;
             let focused_idx = self.focused_doc_idx();
-            let sidebar_action = egui::Panel::left("rustpad_sidebar")
+            let sidebar_action = egui::Panel::left("notepadrs_sidebar")
                 .resizable(true)
                 .default_size(235.0)
                 .min_size(165.0)
@@ -1291,7 +1291,7 @@ impl eframe::App for RustpadApp {
             let font_size = self.settings.font_size;
 
             let mut close_preview = false;
-            let preview_action = egui::Panel::right("rustpad_markdown_preview")
+            let preview_action = egui::Panel::right("notepadrs_markdown_preview")
                 .resizable(true)
                 .default_size(420.0)
                 .min_size(220.0)
@@ -1377,7 +1377,7 @@ impl eframe::App for RustpadApp {
             let mut do_swap = false;
             let mut do_close_split = false;
 
-            let right_res = egui::Panel::right("rustpad_split_pane")
+            let right_res = egui::Panel::right("notepadrs_split_pane")
                 .resizable(true)
                 .default_size(440.0)
                 .min_size(220.0)
@@ -1579,7 +1579,7 @@ mod tests {
         fs::write(&sample_file, "fn main() {\n    let x = 1;  \n}\n").unwrap();
 
         {
-            let mut app = RustpadApp::new(vec![], store.clone());
+            let mut app = NotepadRsApp::new(vec![], store.clone());
             // Opening a file replaces the initial untouched empty "new 1" tab.
             app.open_path(sample_file.clone());
             assert_eq!(app.documents.len(), 1);
@@ -1611,7 +1611,7 @@ mod tests {
         }
 
         // Reopen app: both dirty file edits and unsaved scratchpad must be intact!
-        let restored = RustpadApp::new(vec![], store);
+        let restored = NotepadRsApp::new(vec![], store);
         assert_eq!(restored.documents.len(), 2);
         assert_eq!(restored.active_tab, 1);
         assert_eq!(
@@ -1629,7 +1629,7 @@ mod tests {
     fn duplicate_current_line_inserts_copy_below() {
         let dir = tempdir().unwrap();
         let store = SessionStore::with_root(dir.path().join("session"));
-        let mut app = RustpadApp::new(vec![], store);
+        let mut app = NotepadRsApp::new(vec![], store);
         app.active_doc_mut().content = "first\nsecond\nthird".to_owned();
         app.active_doc_mut().cursor_char_index = 8; // inside "second"
         app.duplicate_current_line();
@@ -1640,7 +1640,7 @@ mod tests {
     fn move_tab_reorders_and_preserves_active_and_split_indices() {
         let dir = tempdir().unwrap();
         let store = SessionStore::with_root(dir.path().join("session"));
-        let mut app = RustpadApp::new(vec![], store);
+        let mut app = NotepadRsApp::new(vec![], store);
         app.new_tab();
         app.new_tab();
         // Tabs: [new 1, new 2, new 3], active = 2 (new 3)
@@ -1663,7 +1663,7 @@ mod tests {
         fs::create_dir(&ws).unwrap();
         let store = SessionStore::with_root(dir.path().join("session"));
 
-        let mut app = RustpadApp::new(vec![], store);
+        let mut app = NotepadRsApp::new(vec![], store);
         app.set_workspace_folder(ws.clone());
         assert!(app.settings.show_sidebar);
 

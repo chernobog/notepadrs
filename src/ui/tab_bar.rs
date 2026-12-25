@@ -66,7 +66,7 @@ pub fn show_tab_bar(
     let mut tab_rects: Vec<Rect> = Vec::with_capacity(documents.len());
 
     egui::ScrollArea::horizontal()
-        .id_salt("rustpad_tab_bar_scroll")
+        .id_salt("notepadrs_tab_bar_scroll")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             ui.horizontal(|ui| {

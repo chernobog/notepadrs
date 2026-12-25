@@ -1,8 +1,8 @@
 [package]
-name = "rustpad"
+name = "notepadrs"
 version = "0.1.0"
 edition = "2021"
-description = "A fast, cross-platform, Notepad++-inspired note and text editor written in Rust"
+description = "NotepadRS: a fast, cross-platform evolution of Notepad++ written in Rust"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

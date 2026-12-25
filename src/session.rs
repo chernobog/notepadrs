@@ -79,9 +79,9 @@ pub struct SessionStore {
 impl SessionStore {
     /// Creates a `SessionStore` using the platform-standard application data directory.
     pub fn default_location() -> Self {
-        let root_dir = ProjectDirs::from("io", "rustpad", "rustpad")
+        let root_dir = ProjectDirs::from("io", "notepadrs", "notepadrs")
             .map(|dirs| dirs.data_local_dir().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".rustpad_session"));
+            .unwrap_or_else(|| PathBuf::from(".notepadrs_session"));
         Self { root_dir }
     }
 
@@ -241,7 +241,7 @@ mod tests {
 
         // 1. Unsaved scratchpad with text (classic Notepad++ behavior!)
         let mut scratch = Document::new_untitled(1, 1);
-        scratch.content = "Quick meeting notes:\n- Ship rustpad MVP".to_owned();
+        scratch.content = "Quick meeting notes:\n- Ship NotepadRS MVP".to_owned();
         scratch.cursor_char_index = 12;
 
         // 2. Clean disk-backed file
@@ -279,7 +279,7 @@ mod tests {
 
         assert_eq!(
             restored.documents[0].content,
-            "Quick meeting notes:\n- Ship rustpad MVP"
+            "Quick meeting notes:\n- Ship NotepadRS MVP"
         );
         assert_eq!(restored.documents[0].cursor_char_index, 12);
         assert_eq!(restored.documents[1].content, "fn main() {}\n");

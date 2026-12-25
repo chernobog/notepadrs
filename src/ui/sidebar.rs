@@ -163,7 +163,7 @@ pub fn show_sidebar(
         let filter_lower = state.filter.trim().to_ascii_lowercase();
 
         egui::ScrollArea::vertical()
-            .id_salt("rustpad_sidebar_scroll")
+            .id_salt("notepadrs_sidebar_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // 1. Open Tabs / Scratchpads section

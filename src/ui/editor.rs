@@ -24,7 +24,7 @@ pub fn show_editor(
     pending_cursor_select: &mut Option<(usize, usize)>,
     ui: &mut Ui,
 ) -> EditorRenderResult {
-    let edit_id = ui.make_persistent_id(("rustpad_editor", pane_id, doc.id));
+    let edit_id = ui.make_persistent_id(("notepadrs_editor", pane_id, doc.id));
 
     // Apply any pending programmatic cursor/selection jump (from Find, Search Results, or Go to Line).
     let mut scroll_to_cursor = false;
@@ -91,7 +91,7 @@ pub fn show_editor(
     };
 
     scroll_area
-        .id_salt(("rustpad_editor_scroll", pane_id, doc.id))
+        .id_salt(("notepadrs_editor_scroll", pane_id, doc.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let viewport_clip = ui.clip_rect();
