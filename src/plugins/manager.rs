@@ -88,18 +88,40 @@ impl PluginManager {
     }
 
     pub fn add_registry(&mut self, reg: ConfiguredRegistry) -> Result<(), String> {
-        if reg.name.trim().is_empty() || reg.index_source.trim().is_empty() {
-            return Err("Registry name and index URL/path are required".to_owned());
-        }
-        if reg.pinned_public_key.trim().len() != 64
-            || hex::decode(reg.pinned_public_key.trim()).is_err()
+        let name = reg.name.trim();
+        let source = reg.index_source.trim();
+        let pk = reg.pinned_public_key.trim().to_ascii_lowercase();
+
+        if name.is_empty()
+            || name.len() > 128
+            || crate::plugins::manifest::has_forbidden_control_or_bidi(name)
         {
+            return Err("Registry name must be 1..=128 printable characters".to_owned());
+        }
+        if source.is_empty()
+            || source.len() > 1024
+            || crate::plugins::manifest::has_forbidden_control_or_bidi(source)
+        {
+            return Err("Registry index URL/path is invalid".to_owned());
+        }
+        if source.contains("://") && !source.starts_with("https://") {
+            return Err("Remote registry URLs must use https://".to_owned());
+        }
+        if pk.len() != 64 || hex::decode(&pk).is_err() {
             return Err("Pinned registry Ed25519 public key must be 64 hex characters".to_owned());
         }
+        if self
+            .registry_store
+            .registries
+            .iter()
+            .any(|existing| existing.index_source == source)
+        {
+            return Err("That registry URL/path is already configured".to_owned());
+        }
         self.registry_store.registries.push(ConfiguredRegistry {
-            name: reg.name.trim().to_owned(),
-            index_source: reg.index_source.trim().to_owned(),
-            pinned_public_key: reg.pinned_public_key.trim().to_ascii_lowercase(),
+            name: name.to_owned(),
+            index_source: source.to_owned(),
+            pinned_public_key: pk,
             last_sequence: 0,
         });
         self.registry_store
@@ -646,5 +668,43 @@ export = "cmd_test"
             .load_errors
             .iter()
             .any(|e| e.contains("folder name must match plugin id")));
+    }
+
+    #[test]
+    fn add_registry_rejects_http_control_chars_and_duplicates() {
+        let dir = tempdir().unwrap();
+        let mut mgr = PluginManager::with_root(dir.path().join("data"), false);
+        let kp = generate_keypair().unwrap();
+
+        // Plain http:// must be rejected upfront.
+        assert!(mgr
+            .add_registry(ConfiguredRegistry {
+                name: "Insecure".to_owned(),
+                index_source: "http://example.com/registry.json".to_owned(),
+                pinned_public_key: kp.public_key_hex.clone(),
+                last_sequence: 0,
+            })
+            .is_err());
+
+        // BiDi / control characters in name must be rejected.
+        assert!(mgr
+            .add_registry(ConfiguredRegistry {
+                name: "Spoof\u{202E}Feed".to_owned(),
+                index_source: "https://example.com/registry.json".to_owned(),
+                pinned_public_key: kp.public_key_hex.clone(),
+                last_sequence: 0,
+            })
+            .is_err());
+
+        // Valid HTTPS registry succeeds once, then duplicate source is rejected.
+        let valid = ConfiguredRegistry {
+            name: "Official".to_owned(),
+            index_source: "https://plugins.notepadrs.dev/registry.json".to_owned(),
+            pinned_public_key: kp.public_key_hex.clone(),
+            last_sequence: 0,
+        };
+        mgr.add_registry(valid.clone()).unwrap();
+        assert!(mgr.add_registry(valid).is_err());
+        assert_eq!(mgr.registry_store.registries.len(), 1);
     }
 }

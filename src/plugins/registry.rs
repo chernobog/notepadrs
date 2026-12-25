@@ -305,6 +305,17 @@ fn validate_registry_structure(index: &SignedRegistryIndex) -> Result<(), String
         if e.author_public_key.len() != 64 || hex::decode(&e.author_public_key).is_err() {
             return Err(format!("Entry `{}` has invalid author_public_key", e.id));
         }
+        if let Some(ref repo) = e.source_repo {
+            if repo.len() > 1024
+                || has_forbidden_control_or_bidi(repo)
+                || !repo.starts_with("https://")
+            {
+                return Err(format!(
+                    "Entry `{}` has invalid source_repo (must be an https:// URL <= 1024 bytes without control chars)",
+                    e.id
+                ));
+            }
+        }
         validate_artifact_locator(&e.manifest_url)?;
         validate_artifact_locator(&e.wasm_url)?;
     }
@@ -604,5 +615,15 @@ mod tests {
             .capabilities
             .insert(PluginCapability::DocumentEditActive);
         assert!(fetch_and_verify_registry_plugin(&cfg.index_source, &cap_lie).is_err());
+
+        // 8. Malicious or non-HTTPS source_repo (delimiter injection / http://) rejected!
+        let mut bad_repo = verified_idx.clone();
+        bad_repo.entries[0].source_repo =
+            Some("https://example.com/repo\nentry\tinjected".to_owned());
+        assert!(sign_registry_index(&mut bad_repo, &registry.secret_key_hex).is_err());
+
+        let mut http_repo = verified_idx;
+        http_repo.entries[0].source_repo = Some("http://insecure.example/repo".to_owned());
+        assert!(sign_registry_index(&mut http_repo, &registry.secret_key_hex).is_err());
     }
 }

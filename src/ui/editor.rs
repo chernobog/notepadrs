@@ -15,6 +15,11 @@ pub struct EditorRenderResult {
     pub interacted: bool,
 }
 
+/// Deterministic `egui::Id` for an editor pane's `TextEdit` widget.
+pub fn editor_widget_id(pane_id: &'static str, doc_id: u64) -> egui::Id {
+    egui::Id::NULL.with(("notepadrs_editor", pane_id, doc_id))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor(
     pane_id: &'static str,
@@ -29,7 +34,7 @@ pub fn show_editor(
     pending_cursor_select: &mut Option<(usize, usize)>,
     ui: &mut Ui,
 ) -> EditorRenderResult {
-    let edit_id = ui.make_persistent_id(("notepadrs_editor", pane_id, doc.id));
+    let edit_id = editor_widget_id(pane_id, doc.id);
 
     let mut text_changed = false;
     let mut interacted = false;

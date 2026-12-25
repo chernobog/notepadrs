@@ -39,7 +39,7 @@ use crate::syntax::SyntaxHighlighter;
 
 use command_palette::{show_command_palette, CommandPaletteState};
 use diagnostics::{show_diagnostics_panel, DiagnosticsAction, DiagnosticsPanelState};
-use editor::show_editor;
+use editor::{editor_widget_id, show_editor};
 use find_bar::{show_find_bar, FindAction, FindPanelState};
 use markdown_preview::{
     show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
@@ -1182,6 +1182,21 @@ impl NotepadRsApp {
         let mut cycle_prev_tab = false;
         let mut escape_pressed = false;
 
+        // Only intercept Undo/Redo for the document when an editor pane owns focus (or no text input does),
+        // so typing in Find, Replace, Sidebar filter, or Plugin Manager fields keeps its own Ctrl+Z.
+        let left_editor_id = self
+            .documents
+            .get(self.active_tab)
+            .map(|d| editor_widget_id("left", d.id));
+        let right_editor_id = self
+            .split_tab
+            .and_then(|i| self.documents.get(i))
+            .map(|d| editor_widget_id("right", d.id));
+        let focused_widget = ctx.memory(|m| m.focused());
+        let editor_owns_undo = !ctx.egui_wants_keyboard_input()
+            || focused_widget
+                .is_some_and(|id| left_editor_id == Some(id) || right_editor_id == Some(id));
+
         ctx.input_mut(|i| {
             let cmd = Modifiers::COMMAND;
             let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -1213,10 +1228,12 @@ impl NotepadRsApp {
             } else if i.consume_key(cmd, Key::P) {
                 actions.push(MenuAction::OpenQuickSwitcher);
             }
-            if i.consume_key(cmd_shift, Key::Z) || i.consume_key(cmd, Key::Y) {
-                actions.push(MenuAction::Redo);
-            } else if i.consume_key(cmd, Key::Z) {
-                actions.push(MenuAction::Undo);
+            if editor_owns_undo {
+                if i.consume_key(cmd_shift, Key::Z) || i.consume_key(cmd, Key::Y) {
+                    actions.push(MenuAction::Redo);
+                } else if i.consume_key(cmd, Key::Z) {
+                    actions.push(MenuAction::Undo);
+                }
             }
             if i.consume_key(cmd, Key::B) {
                 actions.push(MenuAction::ToggleSidebar);

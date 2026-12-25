@@ -57,12 +57,6 @@ pub extern "C" fn cmd_json_pretty() -> i32 {
             }
         },
         Err(e) => {
-            let _ = emit_diagnostic(
-                DIAG_ERROR,
-                e.line().max(1) as u32,
-                e.column().max(1) as u32,
-                &format!("Invalid JSON: {e}"),
-            );
             let _ = set_notice(&format!("Invalid JSON: {e}"));
             1
         }
@@ -90,12 +84,6 @@ pub extern "C" fn cmd_json_minify() -> i32 {
             }
         },
         Err(e) => {
-            let _ = emit_diagnostic(
-                DIAG_ERROR,
-                e.line().max(1) as u32,
-                e.column().max(1) as u32,
-                &format!("Invalid JSON: {e}"),
-            );
             let _ = set_notice(&format!("Invalid JSON: {e}"));
             1
         }
@@ -169,7 +157,7 @@ fn base64_encode(input: &[u8]) -> String {
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return Err("Invalid Base64 length");
     }
 

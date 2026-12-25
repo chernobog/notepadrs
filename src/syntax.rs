@@ -320,8 +320,21 @@ fn append_with_overlays(
 
     let mut cursor = slice_byte_start;
     for bpos in positions {
+        let rel_start = bpos - slice_byte_start;
+        let b_end = (bpos + 1).min(slice_byte_end);
+        let rel_end = b_end - slice_byte_start;
+        if bpos < cursor
+            || !slice.is_char_boundary(rel_start)
+            || !slice.is_char_boundary(rel_end)
+            || !matches!(
+                slice.as_bytes().get(rel_start),
+                Some(b'(' | b')' | b'[' | b']' | b'{' | b'}')
+            )
+        {
+            continue;
+        }
         if bpos > cursor {
-            let before = &slice[(cursor - slice_byte_start)..(bpos - slice_byte_start)];
+            let before = &slice[(cursor - slice_byte_start)..rel_start];
             append_with_search_highlights(
                 job,
                 before,
@@ -332,8 +345,7 @@ fn append_with_overlays(
                 active_match,
             );
         }
-        let b_end = (bpos + 1).min(slice_byte_end);
-        let brk = &slice[(bpos - slice_byte_start)..(b_end - slice_byte_start)];
+        let brk = &slice[rel_start..rel_end];
         let mut brk_fmt = base_format.clone();
         brk_fmt.background = bracket_bg;
         append_with_search_highlights(job, brk, bpos, brk_fmt, dark_mode, matches, active_match);
@@ -403,29 +415,42 @@ fn append_with_search_highlights(
 
         let overlap_start = m.byte_start.max(cursor);
         let overlap_end = m.byte_end.min(slice_byte_end);
+        if overlap_end <= overlap_start {
+            continue;
+        }
+        let rel_cursor = cursor - slice_byte_start;
+        let rel_start = overlap_start - slice_byte_start;
+        let rel_end = overlap_end - slice_byte_start;
+        // Guard against stale match byte offsets landing mid-codepoint on a same-frame UTF-8 edit.
+        if !slice.is_char_boundary(rel_cursor)
+            || !slice.is_char_boundary(rel_start)
+            || !slice.is_char_boundary(rel_end)
+        {
+            continue;
+        }
 
         if overlap_start > cursor {
-            let plain = &slice[(cursor - slice_byte_start)..(overlap_start - slice_byte_start)];
+            let plain = &slice[rel_cursor..rel_start];
             job.append(plain, 0.0, base_format.clone());
         }
 
-        if overlap_end > overlap_start {
-            let highlighted =
-                &slice[(overlap_start - slice_byte_start)..(overlap_end - slice_byte_start)];
-            let mut fmt = base_format.clone();
-            fmt.background = if active_match == Some(match_idx) {
-                active_bg
-            } else {
-                match_bg
-            };
-            job.append(highlighted, 0.0, fmt);
-            cursor = overlap_end;
-        }
+        let highlighted = &slice[rel_start..rel_end];
+        let mut fmt = base_format.clone();
+        fmt.background = if active_match == Some(match_idx) {
+            active_bg
+        } else {
+            match_bg
+        };
+        job.append(highlighted, 0.0, fmt);
+        cursor = overlap_end;
     }
 
     if cursor < slice_byte_end {
-        let tail = &slice[(cursor - slice_byte_start)..];
-        job.append(tail, 0.0, base_format);
+        let rel_cursor = cursor - slice_byte_start;
+        if slice.is_char_boundary(rel_cursor) {
+            let tail = &slice[rel_cursor..];
+            job.append(tail, 0.0, base_format);
+        }
     }
 }
 
@@ -496,5 +521,30 @@ mod tests {
             .sections
             .iter()
             .any(|s| s.format.background != Color32::TRANSPARENT));
+    }
+
+    #[test]
+    fn stale_mid_utf8_search_and_bracket_offsets_never_panic() {
+        let mut hl = SyntaxHighlighter::new();
+        // '🚀' spans bytes 4..8, 'α' spans bytes 9..11.
+        let src = "let 🚀=(α);";
+        let stale_matches = vec![SearchMatch {
+            byte_start: 5, // inside '🚀'
+            byte_end: 10,  // inside 'α'
+            char_start: 5,
+            char_end: 8,
+            line: 1,
+        }];
+        let job = hl.layout_job(
+            src,
+            "Rust",
+            true,
+            14.0,
+            f32::INFINITY,
+            &stale_matches,
+            Some(0),
+            Some((6, 10)), // both mid-UTF-8 bytes!
+        );
+        assert_eq!(job.text, src);
     }
 }

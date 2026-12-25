@@ -44,8 +44,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Clippy on WASM plugin SDK & starter plugins
+        run: |
+          cargo clippy --manifest-path plugins/notepadrs-plugin-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path plugins/text-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path plugins/json-base64-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - name: Build starter WASM plugins
         run: bash plugins/build_plugins.sh
       - name: Sign & verify starter plugins and sample registry
