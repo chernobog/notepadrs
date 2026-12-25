@@ -58,7 +58,7 @@ Another tool edited the file while you had it open.
 Every push and pull request runs `.github/workflows/ci.yml`:
 - `rustfmt` check
 - `cargo-deny` (`deny.toml`) auditing vulnerability advisories, yanked crates, SPDX licenses, and crate sources
-- Full starter WASM plugin build + Ed25519 signing/registry smoke tests + end-to-end integration tests
+- `clippy --target wasm32-unknown-unknown -- -D warnings` on `notepadrs-plugin-sdk` and both starter WASM plugins + starter WASM builds + Ed25519 signing/registry smoke tests + end-to-end integration tests
 - Cross-platform `clippy --all-targets -- -D warnings`, `cargo test --all-targets`, and release builds on Linux, macOS, and Windows
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, packaging Linux/macOS/Windows release archives with starter WASM plugins and `SHA256SUMS.txt` into a GitHub Release.

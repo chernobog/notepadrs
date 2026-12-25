@@ -52,8 +52,8 @@ sequenceDiagram
 1. Open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`).
 2. Switch to the **Signed Registries** tab.
 3. Expand **Add Signed Registry**, enter:
-   - **Name** (e.g., `My Team Plugins`)
-   - **Index URL / Path** pointing to `https://.../registry.json` (or a local signed `registry.json` path)
+   - **Name** (e.g., `My Team Plugins`; 1–128 printable characters)
+   - **Index URL / Path** pointing to `https://.../registry.json` (or a local signed `registry.json` path; non-`https://` remote URLs and duplicate registry sources are rejected immediately)
    - **Pinned Public Key** (64 hex characters provided by the registry maintainer)
 4. Click **Add Registry**, then click **↻ Refresh Signed Catalogs**.
 5. Browse verified listings and click **Download & Review** (or **Download Update & Review**).
@@ -87,7 +87,7 @@ Note the printed `SHA-256` and `Public Key` (the author's public key). Upload `p
 
 ### Step 3: Author `registry.json`
 
-Create `registry.json` (set `issued_at_unix` to current Unix time and `expires_at_unix` up to 90 days ahead; increment `sequence` on every publish):
+Create `registry.json` (set `issued_at_unix` to current Unix time and `expires_at_unix` up to 90 days ahead; increment `sequence` on every publish; optional `source_repo` must be an `https://` URL ≤ 1,024 bytes with no control/BiDi characters and is bound into the signed payload):
 
 ```json
 {

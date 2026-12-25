@@ -99,11 +99,11 @@ cargo run --bin notepadrs-plugin-sign -- sign-registry registry.json registry.ke
 cargo run --bin notepadrs-plugin-sign -- verify-registry registry.json <registry-pubkey-hex>
 ```
 
-Then open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) to either click **Install Plugin Folder...** locally or switch to the **Signed Registries** tab to subscribe to any signed HTTPS registry feed.
+Then open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) to either click **Install Plugin Folder...** locally or switch to the **Signed Registries** tab to subscribe to any signed HTTPS (or air-gapped local) registry feed.
 
 ## Releases & Security CI
 
-- `.github/workflows/ci.yml` runs `rustfmt`, `cargo-deny` (`deny.toml` advisories, yanked crates, license, and source checks), starter WASM plugin builds + Ed25519 signing/registry smoke tests, and cross-platform Clippy + test + release builds on Linux, macOS, and Windows.
+- `.github/workflows/ci.yml` runs `rustfmt`, `cargo-deny` (`deny.toml` advisories, yanked crates, license, and source checks), `clippy --target wasm32-unknown-unknown -- -D warnings` on the plugin SDK & starter WASM plugins + starter builds + Ed25519 signing/registry smoke tests, and cross-platform Clippy + test + release builds on Linux, macOS, and Windows.
 - `.github/workflows/release.yml` builds cross-platform release archives (`tar.gz` / `zip`) with starter WASM plugins and `SHA256SUMS.txt`, and publishes a GitHub Release automatically when pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`). Optionally configure the `PLUGIN_SIGNING_KEY` repository secret to sign bundled first-party plugins in CI.
 
 ## Project Structure

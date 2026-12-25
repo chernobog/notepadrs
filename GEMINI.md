@@ -49,6 +49,9 @@ cargo test --all-targets
 
 Whenever `src/plugins/`, `plugins/`, or `notepadrs-plugin-sign` changes, also verify the full signed WASM pipeline:
 ```bash
+cargo clippy --manifest-path plugins/notepadrs-plugin-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --manifest-path plugins/text-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --manifest-path plugins/json-base64-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 bash plugins/build_plugins.sh
 cargo test --test starter_plugins
 ```

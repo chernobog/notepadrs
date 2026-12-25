@@ -33,6 +33,7 @@ Just like Notepad++, you never have to save a temporary note before closing Note
 
 NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or **16 MB** per tab):
 - Continuous typing within a 750ms window is automatically coalesced into clean undo steps.
+- `Ctrl+Z` / `Ctrl+Y` (`Cmd+Shift+Z`) applies to the active document when an editor pane has focus (or no text input is focused), leaving native input undo intact while typing in the Find bar, Replace box, Sidebar filter, or Plugin Manager fields.
 - Every programmatic edit participates in the exact same undo history—so you can cleanly undo:
   - **Replace** and **Replace All**
   - **Duplicate Current Line** (`Ctrl+D`)
