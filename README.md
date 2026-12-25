@@ -2,6 +2,8 @@
 
 A fast, lightweight, cross-platform evolution of **Notepad++** written in pure Rust with [`egui`](https://github.com/emilk/egui) / `eframe`, [`syntect`](https://github.com/trishume/syntect), [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark), and a hardened [`wasmi`](https://github.com/wasmi-labs/wasmi) WebAssembly plugin sandbox.
 
+> **Full User & Developer Documentation:** Read the [NotepadRS Wiki](https://github.com/chernobog/notepadrs/wiki) (source pages live under [`wiki/`](wiki/Home.md)).
+
 ## Features
 
 - **Multi-Tab Editing & Drag-to-Reorder**: Open unlimited tabs (`new 1`, `new 2`, ...) and files with active/split accent indicators, unsaved dirty dots, pointer drag-and-drop tab reordering, middle-click close, right-click context menu, and drag-and-drop file/folder opening.

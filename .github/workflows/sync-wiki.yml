@@ -1,0 +1,55 @@
+name: Sync GitHub Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'wiki/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync-wiki:
+    name: Publish wiki/ pages to GitHub Wiki
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone and update GitHub Wiki repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          WIKI_DIR="$(mktemp -d)"
+          WIKI_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+
+          if ! git clone "$WIKI_URL" "$WIKI_DIR" 2>/dev/null; then
+            MSG="GitHub Wiki repository is not initialized yet. Visit https://github.com/${GITHUB_REPOSITORY}/wiki, click 'Create the first page' -> 'Save page' once, then run the 'Sync GitHub Wiki' workflow."
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+              echo "::error::${MSG}"
+              exit 1
+            else
+              echo "::warning::${MSG}"
+              exit 0
+            fi
+          fi
+
+          rm -f "$WIKI_DIR"/*.md
+          cp wiki/*.md "$WIKI_DIR/"
+
+          cd "$WIKI_DIR"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "Wiki is already up to date."
+          else
+            git commit -m "Sync wiki documentation from main (${GITHUB_SHA::7})"
+            git push origin HEAD
+            echo "Successfully published wiki pages to https://github.com/${GITHUB_REPOSITORY}/wiki"
+          fi
