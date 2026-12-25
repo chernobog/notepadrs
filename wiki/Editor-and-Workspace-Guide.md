@@ -44,18 +44,18 @@ NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or 
 
 ### Auto-Indent & Block Indent / Unindent
 
-- **Auto-Indent on `Enter`**: Pressing `Enter` preserves the current line's leading whitespace. If the line ends with an opening delimiter (`{`, `(`, `[`, or `:`), NotepadRS automatically adds one extra indentation level (4 spaces).
-- **Block Indent (`Tab`)**: With a multi-line selection active, pressing `Tab` indents every selected line by 4 spaces while keeping the selection aligned. With a single caret, `Tab` inserts 4 spaces.
-- **Block Unindent (`Shift+Tab`)**: Removes up to 4 leading spaces (or a leading `\t`) from the current line or every line in the active selection.
+- **Auto-Indent on `Enter`**: Pressing `Enter` preserves the current line's leading whitespace. If the text before the cursor ends with an opening delimiter (`{`, `(`, `[`, or `:`), NotepadRS automatically adds one extra indentation level (4 spaces).
+- **Block Indent (`Tab`)**: With any text selected (single- or multi-line), pressing `Tab` indents every touched line by 4 spaces while keeping the selection aligned (leaving a trailing untouched line unindented if the selection ends right after a newline). With no selection, `Tab` inserts 4 spaces at the cursor.
+- **Block Unindent (`Shift+Tab`)**: Removes up to 4 leading spaces (or a leading `\t`) from the current line or every line touched by the active selection.
 
 ### Matching Bracket Highlighting
 
-Place your cursor adjacent to any `(`, `)`, `[`, `]`, `{`, or `}` to highlight both the bracket and its matching counterpart directly inside the syntax-highlighted editor.
+Place your cursor adjacent to any `(`, `)`, `[`, `]`, `{`, or `}` to highlight both the bracket and its matching counterpart directly inside the syntax-highlighted editor (scanning up to 128 KB from the cursor).
 
 ### External File-Change Detection
 
-Every 2 seconds, NotepadRS checks the on-disk `(modified timestamp, byte length)` fingerprint of open disk-backed files:
-- If another program (like `git checkout`, a formatter, or a build script) modifies the file on disk, a non-intrusive warning banner appears at the top of the editor:
+Every 2 seconds, NotepadRS checks the on-disk `(modified timestamp, byte length)` fingerprint of the currently focused disk-backed file (background tabs are checked as soon as you switch focus to them):
+- If another program (like `git checkout`, a formatter, or a build script) modifies the file on disk, a non-intrusive warning banner (`⚠ "<filename>" was modified on disk outside NotepadRS.`) appears at the top of the editor:
   - **Reload from Disk**: Loads the new disk contents (and records the previous buffer in Undo history in case you change your mind).
   - **Keep Mine**: Dismisses the banner, updates the tracked disk fingerprint, and marks your local buffer dirty so your version is preserved when you save.
 - You can also trigger a manual reload anytime via **File -> Reload from Disk**.
@@ -67,7 +67,7 @@ Every 2 seconds, NotepadRS checks the on-disk `(modified timestamp, byte length)
 Click **Split** in the status bar, press `Ctrl+\` (`Cmd+\`), or right-click a tab -> **Open in Split View**:
 - View and edit **two different tabs side-by-side**, or open the **same tab** in both panes to compare two parts of a long file with independent scroll positions.
 - Use the right pane's compact header bar to switch its displayed tab, **Swap Left and Right Views (`⇄`)**, or close Split View (`×`).
-- Keyboard shortcuts (Save, Find, Undo/Redo, Plugin commands) always apply to whichever pane currently has focus.
+- Focused-document shortcuts (Save, Find, Undo/Redo, Go to Line, Plugin commands) apply to whichever pane currently has focus.
 
 ---
 
@@ -75,15 +75,15 @@ Click **Split** in the status bar, press `Ctrl+\` (`Cmd+\`), or right-click a ta
 
 Toggle the resizable left sidebar with `Ctrl+B` (`Cmd+B`) or **File -> Open Notes Folder...**:
 - **Open Notes / Scratchpads**: Shows all currently open tabs at the top for quick jumping.
-- **Workspace Folder Tree**: Recursively displays your selected notes/project folder with an instant filename filter box, automatic skipping of noisy build/VCS directories (`.git`, `target`, `node_modules`), and a **Refresh** button.
-- **Create Note Inline**: Create new `.md` notes directly inside the workspace folder (validated against path traversal so notes always stay inside your workspace).
+- **Workspace Folder Tree**: Recursively displays your selected notes/project folder (up to depth 8 / 4,000 entries) with an instant filename filter box, automatic skipping of common build/VCS directories (`.git`, `target`, `node_modules`, `.hg`, `.svn`, `__pycache__`, `.venv`), and a **Refresh (`↻`)** button.
+- **Create Note Inline (`+ Note`)**: When a workspace folder is open, clicking **`+ Note`** opens an inline filename field—omitting an extension automatically appends `.md`, or you can enter a custom filename with an extension (validated as a single filename with no path traversal). When no folder is open, **`+ Note`** opens a new scratchpad tab.
 
 ---
 
 ## Live Markdown Preview (`Ctrl+Shift+M`)
 
 Toggle the resizable right-hand GFM Markdown preview with `Ctrl+Shift+M` (`Cmd+Shift+M`) or the status bar **Preview** button:
-- Renders headings, bold/italic/strikethrough text, bullet/numbered lists, tables, blockquotes, links, horizontal rules, and **syntax-highlighted fenced code blocks** (powered by `syntect`).
+- Renders headings, bold/italic/strikethrough text, inline code, bullet/numbered lists, tables, blockquotes, styled links (rendered as underlined link-colored text; display-only rather than launching an external browser), horizontal rules, and **syntax-highlighted fenced code blocks** (powered by `syntect`).
 - **Interactive Task Checkboxes**: Clicking any `- [ ]` or `- [x]` checkbox in the preview toggles it directly in your Markdown document and pushes an Undo entry.
 
 ---

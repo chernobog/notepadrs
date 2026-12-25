@@ -25,7 +25,7 @@ sequenceDiagram
     Note over User: Verify Registry Ed25519 signature vs pinned key<br/>Verify sequence ≥ last_sequence (anti-rollback)<br/>Verify now ≤ expires_at (anti-freeze, ≤ 90d window)
     User->>Host: Download plugin.toml & plugin.wasm (HTTPS, bounded)
     Note over User: Verify Author Ed25519 signature (notepadrs-plugin-v2)<br/>Verify Author public key == registry entry's author_public_key<br/>Verify WASM SHA-256 == registry entry's wasm_sha256<br/>Verify manifest capabilities == registry entry's capabilities
-    User->>User: Install into PendingApproval<br/>(User inspects capabilities & clicks Approve)
+    User->>User: Install without auto-enabling<br/>(PendingApproval on new install, or diff warning on update)
 ```
 
 ### Security Properties Enforced Automatically
@@ -35,13 +35,15 @@ sequenceDiagram
    - Each **Author Key** signs their own `plugin.toml` + `plugin.wasm` (`notepadrs-plugin-v2`).
    - Even if a registry server is compromised, an attacker **cannot** forge a malicious `.wasm` update or escalate a plugin's capabilities without also stealing that plugin author's private Ed25519 key.
 2. **Anti-Rollback (`sequence`)**:
-   - Every registry update increments a monotonic integer `sequence`. NotepadRS records `last_sequence` in `registries.json` and rejects any catalog with a lower sequence number (blocking downgrade attacks to old vulnerable versions).
+   - Every registry update increments a monotonic integer `sequence`. NotepadRS records `last_sequence` in `registries.lock.json` and rejects any catalog with a lower sequence number (blocking downgrade attacks to old vulnerable versions).
 3. **Anti-Freeze (`expires_at_unix`)**:
    - Every signed catalog has an expiration timestamp (strictly capped at **≤ 90 days** from `issued_at_unix`). Expired catalogs are refused.
-4. **HTTPS-Only & Bounded Downloads**:
-   - Plain `http://` URLs and arbitrary local paths are rejected for remote registries and plugin artifacts. Download sizes are strictly capped (`registry.json` ≤ 2 MB, `plugin.toml` ≤ 128 KB, `plugin.wasm` ≤ 16 MB).
+4. **HTTPS-Only Remote Fetches & Safe Air-Gapped Local Feeds**:
+   - Remote URLs must use **`https://`** (plain `http://`, `ftp://`, `file://`, and other schemes are rejected, and HTTPS is enforced across redirects with a 20s timeout).
+   - For offline/air-gapped environments, a registry's **Index URL / Path** may also point to a local signed `registry.json` file whose entries reference safe relative paths (no leading `/` or `\`, no `..`, and no symlinks) resolved inside that registry's directory.
+   - All reads/downloads are strictly size-bounded (`registry.json` ≤ 2 MB, `plugin.toml` ≤ 128 KB, `plugin.wasm` ≤ 16 MB).
 5. **Mandatory Local Capability Review**:
-   - Installing or updating from a registry **always** places the plugin in `PendingApproval` so you explicitly review its capabilities (and any capability diff on updates) before clicking **Approve**.
+   - Nothing executes automatically after downloading: a **new install** enters `PendingApproval` (**Approve & Enable**), while an **update** to an already-pinned plugin enters `BinaryChanged`, `SignerChanged`, or `CapabilityEscalation` (**Re-Approve & Pin**) until you explicitly review and approve it.
 
 ---
 
@@ -51,11 +53,11 @@ sequenceDiagram
 2. Switch to the **Signed Registries** tab.
 3. Expand **Add Signed Registry**, enter:
    - **Name** (e.g., `My Team Plugins`)
-   - **HTTPS URL** pointing to `registry.json`
-   - **Pinned Ed25519 Public Key** (64 hex characters provided by the registry maintainer)
-4. Click **Add Registry**, then click **Refresh Signed Catalogs**.
+   - **Index URL / Path** pointing to `https://.../registry.json` (or a local signed `registry.json` path)
+   - **Pinned Public Key** (64 hex characters provided by the registry maintainer)
+4. Click **Add Registry**, then click **↻ Refresh Signed Catalogs**.
 5. Browse verified listings and click **Download & Review** (or **Download Update & Review**).
-6. Switch to the **Installed** tab, inspect the capability badges, and click **Approve & Pin**.
+6. NotepadRS switches to the **Installed** tab—inspect the capability badges and click **Approve & Enable** (for new installs) or **Re-Approve & Pin** (for updates).
 
 ---
 

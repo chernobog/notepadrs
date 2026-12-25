@@ -27,16 +27,17 @@ NotepadRS is organized into clean, focused Rust modules with **zero `unsafe` cod
 
 ## Troubleshooting
 
-### A plugin is blocked with "Pending Approval" or "Blocked"
-- **New install**: Every plugin (even from a verified signed registry) requires a one-time manual click on **Approve & Pin** in **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) so you can review its requested capabilities.
-- **After updating a plugin**: If a new version changes its `.wasm` hash, signer key, or adds new capabilities, `plugins.lock.json` blocks execution until you review the diff and re-approve.
-- **Unsigned local plugin**: In standard mode, unsigned plugins are blocked. Either sign it with `notepadrs-plugin-sign sign` or enable **Developer Mode** inside Plugin Manager for local testing.
+### A plugin shows `PENDING APPROVAL`, `BINARY CHANGED`, `SIGNER KEY CHANGED`, `CAPABILITY ESCALATION`, `UNSIGNED BLOCKED`, or `TAMPERED / BLOCKED`
+- **New install (`PENDING APPROVAL`)**: Every newly installed plugin (even from a verified signed registry) requires a one-time manual click on **Approve & Enable** in **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) so you can review its requested capabilities.
+- **After updating a plugin**: If a new version changes its `.wasm` hash (`BINARY CHANGED`), signer key (`SIGNER KEY CHANGED`), or adds new capabilities (`CAPABILITY ESCALATION`), `plugins.lock.json` blocks execution until you review the diff and click **Re-Approve & Pin**.
+- **Unsigned local plugin (`UNSIGNED BLOCKED`)**: In standard mode, unsigned plugins are blocked. Either sign it with `notepadrs-plugin-sign sign` or enable **Developer Mode (allow unsigned local WASM)** inside Plugin Manager for local testing.
+- **Tampered binary or bad signature (`TAMPERED / BLOCKED`)**: Hard-blocked even in Developer Mode; reinstall a clean, properly signed bundle.
 
-### A plugin errored with "Fuel exhausted" or "Memory limit exceeded"
+### A plugin errored with "exceeded CPU instruction budget" or "exceeded sandbox memory limit"
 The plugin attempted to exceed NotepadRS's hard CPU instruction fuel cap (max 50,000,000) or linear memory ceiling (max 32 MB)—for example, due to an infinite loop or a huge input buffer. Try running the command on a smaller text selection instead of an entire multi-megabyte file.
 
 ### Registry refresh fails with "Rollback detected" or "Registry index expired"
-- **Rollback detected**: The remote server served an older `sequence` number than what your NotepadRS instance previously verified. This protects you against downgrade attacks; contact the registry maintainer if they accidentally reset their counter (or remove and re-add the registry if you trust the reset).
+- **Rollback detected**: The remote server served an older `sequence` number than `last_sequence` pinned in `registries.lock.json`. This protects you against downgrade attacks; contact the registry maintainer if they intentionally reset their counter (or remove and re-add the registry if you trust the reset).
 - **Registry index expired**: Signed catalogs expire at most 90 days after issuance (`expires_at_unix`). The registry maintainer needs to re-sign a fresh catalog with an updated timestamp and incremented `sequence`.
 
 ### NotepadRS won't start cleanly or a plugin misbehaves
@@ -45,7 +46,7 @@ Launch with `--safe-mode` to disable all plugin execution while keeping all your
 notepadrs --safe-mode
 ```
 
-### "Modified on disk outside NotepadRS" banner appears
+### `"<filename>" was modified on disk outside NotepadRS.` banner appears
 Another tool edited the file while you had it open.
 - Click **Reload from Disk** to pull in the external changes (your previous buffer is saved in Undo history so `Ctrl+Z` still works!).
 - Click **Keep Mine** to keep your in-memory buffer and overwrite disk the next time you press `Ctrl+S`.

@@ -17,8 +17,11 @@ Each archive contains:
 Verify archive integrity before unpacking using the `SHA256SUMS.txt` file attached to the release:
 
 ```bash
-# Linux / macOS
+# Linux
 sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
 ```
 
 ```powershell
@@ -85,7 +88,7 @@ You can also drag files or folders from your OS file manager directly onto the N
 
 ## Where NotepadRS Stores Your Data
 
-NotepadRS stores all persistent state inside your operating system's standard local application data directory (never inside the current working directory unless the OS data directory cannot be resolved):
+NotepadRS stores all persistent state inside your operating system's standard local application data directory (falling back to `.notepadrs_session/` in the current directory only if the OS data directory cannot be resolved):
 
 | Platform | Default Data Directory |
 |---|---|
@@ -101,6 +104,6 @@ Inside this directory (created with private `0700`/`0600` owner-only permissions
 | `backups/` | Atomic text backups for unsaved scratchpads and dirty file tabs |
 | `plugins/<plugin-id>/` | Installed WASM plugin bundles (`plugin.toml` + `plugin.wasm`) |
 | `plugins.lock.json` | Approved plugin pins (SHA-256 hash, signer public key, approved capabilities, enabled state, Developer Mode flag) |
-| `registries.json` | Subscribed signed plugin registries, pinned Ed25519 keys, and monotonic anti-rollback sequence numbers |
+| `registries.lock.json` | Subscribed signed plugin registries, pinned Ed25519 keys, and monotonic anti-rollback sequence numbers |
 
 > **Tip:** Because all session and plugin files live cleanly in one directory, backing up or migrating your NotepadRS setup is as simple as copying that folder.

@@ -7,9 +7,9 @@ NotepadRS provides fast keyboard-first navigation across commands, files, open t
 ## Unified Command Palette (`Ctrl+Shift+P`)
 
 Press `Ctrl+Shift+P` (`Cmd+Shift+P` on macOS) or choose **Search -> Command Palette...** to open the fuzzy command launcher:
-- Searches **every built-in editor action** (File, Edit, Search, View, Encoding, Plugin Manager, etc.) **and every command exposed by your approved WASM plugins**.
+- Searches built-in commands across **File**, **Edit**, **Search**, **View**, and **Plugins**, **plus every command exposed by your approved WASM plugins** (unless running in `--safe-mode`).
 - Navigate with `Up` / `Down`, run with `Enter`, or dismiss with `Esc`.
-- Displays category badges (`[File]`, `[Edit]`, `[View]`, `[Plugin: Text Tools]`, ...) and keyboard shortcut hints right beside each entry.
+- Displays category badges (`[File]`, `[Edit]`, `[Search]`, `[View]`, `[Plugins]`, and `[Plugin]` with `<Plugin Name>: <Command Title>`) and keyboard shortcut hints right beside each entry.
 
 ---
 
@@ -26,14 +26,14 @@ Fuzzy scoring prioritizes word boundaries and exact prefix matches so typing a f
 ## Single-File Find & Replace (`Ctrl+F` / `Ctrl+H`)
 
 Press `Ctrl+F` for the compact **Find** bar, or `Ctrl+H` to expand the **Replace** row:
-- **Pre-populated query**: If you have single-line text selected when opening Find, it is automatically filled into the search box.
+- **Pre-populated query**: If you have single-line text selected (up to 200 bytes) when opening Find, it is automatically filled into the search box.
 - **Live highlighting**: All matches in the focused editor pane are highlighted, with a distinct highlight on the currently active match.
 - **Options**:
   - **Match Case** (`Aa`)
-  - **Whole Word** (`\b`)
-  - **Regex** (`.*`) — supports Rust regular expressions, including capture-group replacements like `$1`, `$2`, or `${name}` (in literal mode, `$` is never expanded).
-  - **Wrap Around** — continues seamlessly from the top/bottom of the file.
-- **Navigation**: Press `F3` / `Shift+F3` (or `Enter` in the Find box) to step forward/backward through matches.
+  - **Match Whole Word** (`\b`)
+  - **Regular Expression** (`.*`) — supports Rust regular expressions, including capture-group replacements like `$1`, `$2`, or `${name}` (in literal mode, `$` is never expanded).
+  - **Wrap Around** (`↻`) — enabled by default; continues seamlessly from the top/bottom of the file.
+- **Navigation**: Press `F3` / `Shift+F3` (or `Enter` / `Shift+Enter` inside the Find box) to step forward/backward through matches. Pressing `Enter` inside the Replace box replaces the current match and advances.
 - **Undoable Replacements**: Both **Replace** and **Replace All** push clean Undo entries onto the document's history.
 
 ---
@@ -43,10 +43,10 @@ Press `Ctrl+F` for the compact **Find** bar, or `Ctrl+H` to expand the **Replace
 Press `Ctrl+Shift+F` (`Cmd+Shift+F`) or use **Search -> Find in All Open Tabs...** / **Search -> Find in Files...** to open the dockable bottom **Search Results** panel:
 
 - **Scope toggle**:
-  - **Open Tabs**: Searches across every currently open tab, including unsaved scratchpads and dirty edits.
-  - **Directory (Find in Files)**: Recursively searches a chosen folder on disk (defaults to your workspace folder or active file's parent directory).
-- **Wildcard File Filter**: Filter directory searches with comma-separated patterns like `*.rs, *.md, *.toml`.
-- **Smart Safety Guards**: Automatically skips binary files, hidden/build directories (`.git`, `target`, `node_modules`, etc.), symlinks, and oversized files.
+  - **Open Tabs**: Searches across every currently open tab, including unsaved scratchpads and dirty edits (capped at 5,000 hits).
+  - **In Files**: Recursively searches a chosen folder on disk (defaults to your workspace folder or active file's parent directory).
+- **Wildcard File Filter**: Filter directory searches with comma-, semicolon-, or whitespace-separated patterns like `*.rs, *.md, *.toml`.
+- **Smart Safety Guards**: Automatically skips binary files, common VCS/build directories (`.git`, `target`, `node_modules`, `.hg`, `.svn`, `__pycache__`, `.venv`), symlinks, and files larger than 2 MB.
 - **Clickable Previews**: Results are grouped by file with line numbers and highlighted match snippets—clicking any hit opens (or focuses) the file and selects the exact match.
 
 ---

@@ -26,8 +26,8 @@ On macOS, `Ctrl` shortcuts automatically map to `Cmd` (`⌘`).
 |---|---|---|
 | `Ctrl+Z` | `Cmd+Z` | Undo |
 | `Ctrl+Y` or `Ctrl+Shift+Z` | `Cmd+Shift+Z` or `Cmd+Y` | Redo |
-| `Tab` | `Tab` | Indent selected lines (or insert 4 spaces) |
-| `Shift+Tab` | `Shift+Tab` | Unindent current line or selected lines |
+| `Tab` | `Tab` | Indent any selected text's lines by 4 spaces (or insert 4 spaces at cursor) |
+| `Shift+Tab` | `Shift+Tab` | Unindent current line or lines touched by selection |
 | `Enter` | `Enter` | New line with smart auto-indentation |
 | `Ctrl+D` | `Cmd+D` | Duplicate current line |
 
@@ -57,7 +57,7 @@ On macOS, `Ctrl` shortcuts automatically map to `Cmd` (`⌘`).
 | `Ctrl+\` | `Cmd+\` | Toggle Split View (side-by-side panes) |
 | `Ctrl+Shift+M` | `Cmd+Shift+M` | Toggle Live Markdown Preview |
 | `Ctrl+Shift+X` | `Cmd+Shift+X` | Open Plugin Manager & Signed Registries |
-| `Alt+Z` | `Alt+Z` | Toggle Word Wrap |
+| `Alt+Z` | `Option+Z` | Toggle Word Wrap |
 | `Ctrl++` (or `Ctrl+=`) | `Cmd++` (or `Cmd+=`) | Zoom In |
 | `Ctrl+-` | `Cmd+-` | Zoom Out |
 | `Ctrl+0` | `Cmd+0` | Reset Zoom to default (14pt) |

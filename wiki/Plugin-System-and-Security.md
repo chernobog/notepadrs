@@ -77,8 +77,8 @@ NotepadRS ships with two reference plugins under `plugins/`:
 
 ### 2. JSON & Base64 Tools (`io.notepadrs.json-base64-tools`)
 - **Validate JSON (Diagnostics)** — parses JSON and emits clickable `ERROR` (with exact line/column) or `INFO` diagnostics into the bottom Diagnostics panel
-- **Pretty-Print JSON** — formats with 2-space indentation (also emits clickable syntax error diagnostics if invalid)
-- **Minify JSON** — strips unnecessary whitespace
+- **Pretty-Print JSON** — formats valid JSON with 2-space indentation (reports parse errors in the status notice on invalid JSON)
+- **Minify JSON** — strips unnecessary whitespace from valid JSON (reports parse errors in the status notice on invalid JSON)
 - **Base64 Encode** / **Base64 Decode**
 
 *(Tip: When you select text before running a transform command, the plugin operates only on your selection!)*
@@ -88,8 +88,8 @@ NotepadRS ships with two reference plugins under `plugins/`:
 ## Managing Plugins in the UI
 
 Open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`):
-- **Install Plugin Folder...**: Copy a local plugin folder (`plugin.toml` + `plugin.wasm`) into NotepadRS's plugin store, inspect its verification status and capability badges, and click **Approve & Pin**.
-- **Signed Registries tab**: Subscribe to remote HTTPS signed plugin catalogs (see [[Signed Registries & Distribution|Signed-Registries-and-Distribution]]).
-- **Enable / Disable / Revoke**: Toggle approved plugins off temporarily or revoke trust completely.
-- **Developer Mode (Unsigned Local Testing)**: Disabled by default. Enable it *only* when developing your own unsigned local `.wasm` plugins—every local unsigned plugin still requires explicit per-hash approval and re-approval whenever you recompile it.
+- **Install Plugin Folder...**: Copy a local plugin folder (`plugin.toml` + `plugin.wasm`) into NotepadRS's plugin store, inspect its verification status and capability badges, and click **Approve & Enable** (or **Re-Approve & Pin** when updating an already-pinned plugin).
+- **Signed Registries tab**: Subscribe to remote HTTPS or air-gapped local signed plugin catalogs (see [[Signed Registries & Distribution|Signed-Registries-and-Distribution]]).
+- **Enable / Disable / Revoke Trust**: Toggle approved plugins off temporarily or click **Revoke Trust** to remove their lockfile pin.
+- **Developer Mode (allow unsigned local WASM)**: Disabled by default. Enable it *only* when developing your own unsigned local `.wasm` plugins—every local unsigned plugin still requires explicit per-hash approval and re-approval whenever you recompile it.
 - **Safe Mode (`--safe-mode`)**: Launch `notepadrs --safe-mode` to block all plugin execution immediately without deleting any installed plugins.

@@ -23,7 +23,7 @@ A fast, lightweight, cross-platform evolution of **Notepad++** written in pure R
 - **Secure Sandboxed WASM Plugin System & Signed Registries (`Ctrl+Shift+X`)**:
   - **Zero-trust WebAssembly sandbox (`wasmi`)**: Plugins execute off the UI thread in a pure-Rust interpreter with no JIT/RWX memory, zero WASI/filesystem/network/process imports, CPU fuel metering, and strict linear memory ceilings.
   - **Richer Sandboxed Host ABI**: Capability-gated `document:read_metadata` (basename-only, never leaking host paths) and `ui:diagnostics` feeding a clickable bottom **Diagnostics** panel that jumps straight to `(line, col)`.
-  - **Decentralized Signed Registries ("Plugin Admin")**: TUF-style signed `registry.json` feeds with Ed25519 signature verification, expiration windows, monotonic anti-rollback sequence numbers, HTTPS-only bounded downloads, and **dual-key trust separation** (registry keys sign the index; author keys sign each plugin). Every downloaded plugin still lands in `PendingApproval` for local capability review.
+  - **Decentralized Signed Registries ("Plugin Admin")**: TUF-style signed `registry.json` feeds with Ed25519 signature verification, expiration windows (≤ 90 days), monotonic anti-rollback sequence numbers (`registries.lock.json`), HTTPS-only remote fetches (plus air-gapped local file registries with safe relative paths), bounded downloads, and **dual-key trust separation** (registry keys sign the index; author keys sign each plugin). Nothing auto-executes: new installs land in `PendingApproval` (**Approve & Enable**) and updates flag `BinaryChanged` / `SignerChanged` / `CapabilityEscalation` (**Re-Approve & Pin**).
   - **Supply-chain hardening**: Every plugin is verified with **SHA-256** + strict **Ed25519** signatures binding `(id, version, wasm_sha256, capabilities, commands, limits)`, pinned in `plugins.lock.json`, and re-verified on disk before every execution (TOCTOU protection).
   - **Safe Mode**: Launch with `--safe-mode` to disable all plugin execution.
 - **Syntax Highlighting & Pixel-Aligned Line Numbers**: Built-in `syntect` highlighting with automatic extension/shebang detection, frame-level `LayoutJob` caching, word wrap, and a dynamic gutter that stays aligned even on wrapped lines.
@@ -39,7 +39,7 @@ A fast, lightweight, cross-platform evolution of **Notepad++** written in pure R
 | `Ctrl+Shift+S` / `Cmd+Shift+S` | Save As |
 | `Ctrl+W` / `Cmd+W` | Close current tab |
 | `Ctrl+Z` / `Ctrl+Y` (`Cmd+Shift+Z`) | Undo / Redo |
-| `Tab` / `Shift+Tab` | Block indent / unindent selection (or insert/remove indent) |
+| `Tab` / `Shift+Tab` | Indent selected lines (or insert 4 spaces) / unindent |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Cycle open tabs |
 | `Ctrl+Shift+P` / `Cmd+Shift+P` | Unified Command Palette (built-in & plugin commands) |
 | `Ctrl+P` / `Cmd+P` | Quick Switcher (open tabs & workspace files) |

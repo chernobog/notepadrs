@@ -125,7 +125,7 @@ notepadrs-plugin-sign sign dist/line-helpers author.key
 notepadrs-plugin-sign verify dist/line-helpers
 ```
 
-Install `dist/line-helpers` in NotepadRS via **Plugins -> Plugin Manager... -> Install Plugin Folder...**, review its capabilities, and click **Approve & Pin**.
+Install `dist/line-helpers` in NotepadRS via **Plugins -> Plugin Manager... -> Install Plugin Folder...**, review its capabilities, and click **Approve & Enable**.
 
 ---
 
@@ -140,16 +140,16 @@ All host imports live in the `"notepadrs"` WASM import module. Calling any funct
 | `read_metadata_json() -> Result<String, i32>` | `host_metadata_len()`, `host_read_metadata(ptr, max)` | `document:read_metadata` | Returns JSON `{"filename":"...","language":"...","cursor_line":1,"cursor_col":1}` (basename only) |
 | `write_output(text: &str) -> Result<(), i32>` | `host_write_output(ptr, len)` | `selection:replace` or `document:edit_active` | Replaces active selection (if input was selection) or whole document (≤ 16 MB) |
 | `set_notice(msg: &str) -> Result<(), i32>` | `host_set_notice(ptr, len)` | `ui:status_notice` | Sets status bar notice (≤ 256 bytes, BiDi & control chars stripped) |
-| `emit_diagnostic(sev, line, col, msg)` | `host_emit_diagnostic(sev, line, col, ptr, len)` | `ui:diagnostics` | Appends a clickable diagnostic (`DIAG_INFO=0`, `DIAG_WARN=1`, `DIAG_ERROR=2`; max 256 per run, msg ≤ 256 bytes) |
+| `emit_diagnostic(sev, line, col, msg)` | `host_emit_diagnostic(sev, line, col, ptr, len)` | `ui:diagnostics` | Appends a clickable diagnostic (`DIAG_INFO=0`, `DIAG_WARN=1`, `DIAG_ERROR=2`; max 256 per run, msg ≤ 256 bytes). Return `0` from your exported command so NotepadRS opens the Diagnostics panel with your emitted items. |
 
 ---
 
 ## Host-Enforced Constraints & Ceilings
 
 No manifest can bypass these hard host limits:
-- `id`: 1–96 ASCII chars `[a-z0-9._-]`, no leading/trailing `.` or `..` (prevents path traversal).
+- `id`: 1–128 ASCII chars (`A-Z`, `a-z`, `0-9`, `.`, `-`, `_`), starting and ending with an ASCII alphanumeric character, and never containing `..` (prevents path traversal).
 - `wasm`: single filename ending in `.wasm` (no subdirectories or `..`).
-- `plugin.toml` size: ≤ 128 KB; `plugin.wasm` size: ≤ 16 MB; commands per plugin: ≤ 64.
+- `plugin.toml` size: ≤ 128 KB; `plugin.wasm` size: ≤ 16 MB; commands per plugin: 1–64.
 - `max_memory_mb`: clamped to `1..=32` MB (default `16` MB).
 - `max_fuel`: clamped to `10_000..=50_000_000` (default `10_000_000`).
 - **No WASI**: Make sure your plugin builds for `wasm32-unknown-unknown` and does not pull in WASI or OS-dependent crates.
