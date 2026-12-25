@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use crate::fs_util::is_safe_single_filename;
 
 /// Hard host-enforced resource ceilings that no plugin manifest can exceed.
 pub const HOST_MAX_MEMORY_MB: u32 = 32;
@@ -10,6 +11,9 @@ pub const HOST_MAX_FUEL: u64 = 50_000_000;
 pub const HOST_DEFAULT_FUEL: u64 = 10_000_000;
 pub const HOST_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const HOST_MAX_NOTICE_BYTES: usize = 256;
+pub const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
+pub const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_PLUGIN_COMMANDS: usize = 64;
 
 /// Risk classification displayed in the Plugin Manager permission review UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,8 +144,14 @@ pub struct PluginManifest {
 }
 
 impl PluginManifest {
-    /// Parses and validates a `plugin.toml` string, rejecting invalid IDs or path traversal attempts.
+    /// Parses and validates a `plugin.toml` string, rejecting invalid IDs, control characters,
+    /// or path traversal attempts.
     pub fn parse_and_validate(raw: &str) -> Result<Self, String> {
+        if (raw.len() as u64) > MAX_MANIFEST_BYTES {
+            return Err(format!(
+                "plugin.toml exceeds maximum size ({MAX_MANIFEST_BYTES} bytes)"
+            ));
+        }
         let manifest: Self =
             toml::from_str(raw).map_err(|e| format!("Invalid plugin.toml: {e}"))?;
         manifest.validate()?;
@@ -149,48 +159,60 @@ impl PluginManifest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.id.is_empty()
-            || self.id.len() > 128
-            || !self
-                .id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        {
+        if !is_valid_plugin_id(&self.id) {
             return Err(format!(
-                "Invalid plugin id {:?}: must be 1..=128 ASCII alphanumeric/./-/_ chars",
+                "Invalid plugin id {:?}: must be 1..=128 ASCII alphanumeric/./-/_ chars, start & end with alphanumeric, and never contain `..`",
                 self.id
             ));
         }
 
-        if self.name.trim().is_empty() {
-            return Err("Plugin name cannot be empty".to_owned());
+        if self.name.trim().is_empty()
+            || self.name.len() > 128
+            || has_forbidden_control_or_bidi(&self.name)
+        {
+            return Err("Plugin name must be 1..=128 printable characters".to_owned());
         }
-        if self.version.trim().is_empty() {
-            return Err("Plugin version cannot be empty".to_owned());
+        if self.version.trim().is_empty()
+            || self.version.len() > 64
+            || has_forbidden_control_or_bidi(&self.version)
+        {
+            return Err("Plugin version must be 1..=64 printable characters".to_owned());
+        }
+        if self.description.len() > 1024 || has_forbidden_control_or_bidi(&self.description) {
+            return Err("Plugin description exceeds limit or contains control chars".to_owned());
+        }
+        if self.author.len() > 128 || has_forbidden_control_or_bidi(&self.author) {
+            return Err("Plugin author exceeds limit or contains control chars".to_owned());
         }
 
         // Prevent path traversal out of the plugin directory.
-        let wasm_path = Path::new(&self.wasm);
-        let mut comps = wasm_path.components();
-        let is_single_normal =
-            matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
-        if !is_single_normal || !self.wasm.ends_with(".wasm") {
+        if !is_safe_single_filename(&self.wasm) || !self.wasm.ends_with(".wasm") {
             return Err(format!(
                 "Invalid wasm filename {:?}: must be a single .wasm file in the plugin directory",
                 self.wasm
             ));
         }
 
-        if self.commands.is_empty() {
-            return Err("Plugin manifest must declare at least one command".to_owned());
+        if self.commands.is_empty() || self.commands.len() > MAX_PLUGIN_COMMANDS {
+            return Err(format!(
+                "Plugin manifest must declare between 1 and {MAX_PLUGIN_COMMANDS} commands"
+            ));
         }
         let mut seen_ids = BTreeSet::new();
         for cmd in &self.commands {
             if cmd.id.trim().is_empty()
+                || cmd.id.len() > 64
                 || cmd.title.trim().is_empty()
+                || cmd.title.len() > 128
                 || cmd.export.trim().is_empty()
+                || cmd.export.len() > 128
+                || has_forbidden_control_or_bidi(&cmd.id)
+                || has_forbidden_control_or_bidi(&cmd.title)
+                || has_forbidden_control_or_bidi(&cmd.export)
             {
-                return Err("Every command must define non-empty id, title, and export".to_owned());
+                return Err(
+                    "Every command must define valid printable id, title, and export".to_owned(),
+                );
             }
             if !seen_ids.insert(cmd.id.as_str()) {
                 return Err(format!("Duplicate command id {:?}", cmd.id));
@@ -199,6 +221,32 @@ impl PluginManifest {
 
         Ok(())
     }
+}
+
+/// Validates a plugin ID so it is safe both as a unique identifier and as a single directory name.
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 128 || id.contains("..") {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    id.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Detects control characters and Unicode BiDi override characters (Trojan Source / UI spoofing).
+pub fn has_forbidden_control_or_bidi(s: &str) -> bool {
+    s.chars().any(is_control_or_bidi)
+}
+
+pub fn is_control_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 #[cfg(test)]
@@ -233,8 +281,15 @@ export = "cmd_upper"
     }
 
     #[test]
-    fn rejects_wasm_path_traversal() {
-        let raw = r#"
+    fn rejects_wasm_and_id_path_traversal_and_control_injection() {
+        for bad_id in [".", "..", "a..b", ".hidden", "bad/id", "bad\\id", "-lead"] {
+            assert!(
+                !is_valid_plugin_id(bad_id),
+                "expected {bad_id:?} to be rejected"
+            );
+        }
+
+        let raw_wasm_escape = r#"
 id = "io.evil.escape"
 name = "Evil"
 version = "0.1.0"
@@ -245,6 +300,22 @@ id = "x"
 title = "X"
 export = "x"
 "#;
-        assert!(PluginManifest::parse_and_validate(raw).is_err());
+        assert!(PluginManifest::parse_and_validate(raw_wasm_escape).is_err());
+
+        let raw_id_dotdot = r#"
+id = ".."
+name = "Escape"
+version = "0.1.0"
+wasm = "plugin.wasm"
+
+[[commands]]
+id = "x"
+title = "X"
+export = "x"
+"#;
+        assert!(PluginManifest::parse_and_validate(raw_id_dotdot).is_err());
+
+        let raw_newline_inject = "id = \"io.evil.nl\"\nname = \"Evil\"\nversion = \"1.0\\ncapabilities=all\"\nwasm = \"plugin.wasm\"\n[[commands]]\nid = \"x\"\ntitle = \"X\"\nexport = \"x\"\n";
+        assert!(PluginManifest::parse_and_validate(raw_newline_inject).is_err());
     }
 }

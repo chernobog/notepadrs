@@ -6,13 +6,17 @@ use std::path::Path;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
+use crate::fs_util::{atomic_write_private, read_regular_file_bounded};
 use crate::plugins::manifest::{PluginCapability, PluginManifest};
+
+const MAX_LOCKFILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Cryptographic verification outcome for a plugin directory on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationStatus {
-    /// Both SHA-256 hash and strict Ed25519 signature over `(id, version, sha256, capabilities)` passed.
+    /// Both SHA-256 hash and strict Ed25519 signature over the full canonical manifest payload passed.
     VerifiedSigned { sha256: String, public_key: String },
     /// No signature present (optional `sha256` matched if provided). Only runnable in Developer Mode.
     Unsigned { sha256: String },
@@ -86,6 +90,12 @@ pub struct GeneratedKeypair {
     pub public_key_hex: String,
 }
 
+impl Drop for GeneratedKeypair {
+    fn drop(&mut self) {
+        self.secret_key_hex.zeroize();
+    }
+}
+
 /// Signature metadata produced when signing a plugin package.
 #[derive(Debug, Clone)]
 pub struct PluginSignatureBundle {
@@ -115,23 +125,41 @@ pub struct PluginLockfile {
 }
 
 impl PluginLockfile {
+    /// Loads `plugins.lock.json`, returning a warning message if the file exists but could not be parsed.
+    pub fn load_with_warning(path: &Path) -> (Self, Option<String>) {
+        if fs::symlink_metadata(path).is_err() {
+            return (Self::default(), None);
+        }
+        let bytes = match read_regular_file_bounded(path, MAX_LOCKFILE_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read plugins.lock.json safely (failing closed): {e}"
+                    )),
+                );
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(lock) => (lock, None),
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "Corrupt plugins.lock.json (failing closed; re-approval required): {e}"
+                )),
+            ),
+        }
+    }
+
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::load_with_warning(path).0
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, path)?;
-        Ok(())
+        atomic_write_private(path, json.as_bytes())
     }
 }
 
@@ -142,17 +170,30 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Builds the canonical domain-separated payload signed by Ed25519.
-/// Binding `id`, `version`, `wasm_sha256`, and sorted `capabilities` guarantees
-/// an attacker cannot edit `plugin.toml` to escalate permissions or spoof identity.
+/// Builds the canonical domain-separated payload signed by Ed25519 (`notepadrs-plugin-v2`).
+///
+/// Binds `id`, `version`, `wasm` filename, `wasm_sha256`, sorted `capabilities`, `limits`,
+/// and sorted `commands` (`id`, `export`, `title`) so an attacker cannot tamper with ANY
+/// security-relevant field of `plugin.toml` without invalidating the Ed25519 signature.
 pub fn canonical_signing_payload(manifest: &PluginManifest, wasm_sha256: &str) -> Vec<u8> {
     let caps: Vec<&str> = manifest.capabilities.iter().map(|c| c.as_str()).collect();
+    let mut cmds: Vec<String> = manifest
+        .commands
+        .iter()
+        .map(|c| format!("{}\t{}\t{}", c.id, c.export, c.title))
+        .collect();
+    cmds.sort();
+
     let payload = format!(
-        "notepadrs-plugin-v1\nid={}\nversion={}\nwasm_sha256={}\ncapabilities={}\n",
+        "notepadrs-plugin-v2\nid={}\nversion={}\nwasm={}\nwasm_sha256={}\ncapabilities={}\nmax_memory_mb={}\nmax_fuel={}\ncommands={}\n",
         manifest.id,
         manifest.version,
+        manifest.wasm,
         wasm_sha256.to_ascii_lowercase(),
-        caps.join(",")
+        caps.join(","),
+        manifest.limits.max_memory_mb,
+        manifest.limits.max_fuel,
+        cmds.join("\n  ")
     );
     payload.into_bytes()
 }
@@ -162,6 +203,7 @@ pub fn generate_keypair() -> Result<GeneratedKeypair, String> {
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|e| format!("CSPRNG error: {e}"))?;
     let signing_key = SigningKey::from_bytes(&secret);
+    secret.zeroize();
     let verifying_key = signing_key.verifying_key();
     Ok(GeneratedKeypair {
         secret_key_hex: hex::encode(signing_key.to_bytes()),
@@ -175,13 +217,20 @@ pub fn sign_plugin(
     wasm_bytes: &[u8],
     secret_key_hex: &str,
 ) -> Result<PluginSignatureBundle, String> {
-    let secret_vec =
+    let mut secret_vec =
         hex::decode(secret_key_hex.trim()).map_err(|e| format!("Invalid secret key hex: {e}"))?;
-    let secret_arr: [u8; 32] = secret_vec
-        .try_into()
-        .map_err(|_| "Ed25519 secret key must be exactly 32 bytes (64 hex chars)".to_owned())?;
+    let mut secret_arr: [u8; 32] = match secret_vec.as_slice().try_into() {
+        Ok(arr) => arr,
+        Err(_) => {
+            secret_vec.zeroize();
+            return Err("Ed25519 secret key must be exactly 32 bytes (64 hex chars)".to_owned());
+        }
+    };
+    secret_vec.zeroize();
 
     let signing_key = SigningKey::from_bytes(&secret_arr);
+    secret_arr.zeroize();
+
     let verifying_key = signing_key.verifying_key();
     let sha256 = compute_sha256_hex(wasm_bytes);
     let payload = canonical_signing_payload(manifest, &sha256);
@@ -364,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_plugin_verifies_and_detects_tampered_binary_or_capability_escalation() {
+    fn signed_plugin_verifies_and_detects_tampered_binary_capabilities_commands_or_limits() {
         let keys = generate_keypair().unwrap();
         let wasm = b"\0asm\x01\0\0\0";
         let mut manifest = sample_manifest();
@@ -384,13 +433,29 @@ mod tests {
             VerificationStatus::HashMismatch { .. }
         ));
 
-        // Tampering with capabilities in plugin.toml breaks Ed25519 signature!
+        // Tampering with capabilities in plugin.toml breaks Ed25519 signature.
         let mut escalated = manifest.clone();
         escalated
             .capabilities
             .insert(PluginCapability::DocumentEditActive);
         assert!(matches!(
             verify_plugin_package(&escalated, wasm),
+            VerificationStatus::InvalidSignature { .. }
+        ));
+
+        // Tampering with command export target breaks Ed25519 signature (F-03).
+        let mut remapped = manifest.clone();
+        remapped.commands[0].export = "cmd_secret_export".to_owned();
+        assert!(matches!(
+            verify_plugin_package(&remapped, wasm),
+            VerificationStatus::InvalidSignature { .. }
+        ));
+
+        // Tampering with resource limits breaks Ed25519 signature (F-03).
+        let mut raised_limits = manifest.clone();
+        raised_limits.limits.max_fuel = 49_000_000;
+        assert!(matches!(
+            verify_plugin_package(&raised_limits, wasm),
             VerificationStatus::InvalidSignature { .. }
         ));
     }

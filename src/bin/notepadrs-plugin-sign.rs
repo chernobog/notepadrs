@@ -1,12 +1,18 @@
 use std::env;
-use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
-use notepadrs::plugins::manifest::PluginManifest;
+use zeroize::Zeroize;
+
+use notepadrs::fs_util::{
+    atomic_write_private, create_new_private_file, read_regular_file_bounded,
+};
+use notepadrs::plugins::manifest::{PluginManifest, MAX_MANIFEST_BYTES, MAX_WASM_BYTES};
 use notepadrs::plugins::security::{
     generate_keypair, sign_plugin, verify_plugin_package, VerificationStatus,
 };
+
+const MAX_KEYFILE_BYTES: u64 = 1024;
 
 fn usage() {
     eprintln!(
@@ -27,16 +33,14 @@ fn main() -> ExitCode {
             };
             match generate_keypair() {
                 Ok(kp) => {
-                    if let Err(e) = fs::write(out_path, format!("{}\n", kp.secret_key_hex)) {
-                        eprintln!("Failed to write secret key: {e}");
+                    let mut key_content = format!("{}\n", kp.secret_key_hex);
+                    let res = create_new_private_file(Path::new(out_path), key_content.as_bytes());
+                    key_content.zeroize();
+                    if let Err(e) = res {
+                        eprintln!("Failed to create secret key file (refusing to overwrite existing files or symlinks): {e}");
                         return ExitCode::FAILURE;
                     }
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(out_path, fs::Permissions::from_mode(0o600));
-                    }
-                    println!("Saved Ed25519 secret key to {out_path} (keep this private!)");
+                    println!("Saved Ed25519 secret key to {out_path} with 0600 permissions (keep this private!)");
                     println!("Public key: {}", kp.public_key_hex);
                     ExitCode::SUCCESS
                 }
@@ -77,24 +81,32 @@ fn main() -> ExitCode {
 
 fn cmd_sign(plugin_dir: &Path, key_file: &Path) -> Result<(), String> {
     let manifest_path = plugin_dir.join("plugin.toml");
-    let raw = fs::read_to_string(&manifest_path)
+    let raw_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
         .map_err(|e| format!("Could not read {}: {e}", manifest_path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", manifest_path.display()))?;
     let mut manifest = PluginManifest::parse_and_validate(&raw)?;
 
     let wasm_path = plugin_dir.join(&manifest.wasm);
-    let wasm_bytes =
-        fs::read(&wasm_path).map_err(|e| format!("Could not read {}: {e}", wasm_path.display()))?;
-    let secret_hex = fs::read_to_string(key_file)
+    let wasm_bytes = read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES)
+        .map_err(|e| format!("Could not read {}: {e}", wasm_path.display()))?;
+    let mut secret_bytes = read_regular_file_bounded(key_file, MAX_KEYFILE_BYTES)
         .map_err(|e| format!("Could not read {}: {e}", key_file.display()))?;
+    let mut secret_hex = String::from_utf8(secret_bytes.clone())
+        .map_err(|_| format!("{} is not valid UTF-8", key_file.display()))?;
+    secret_bytes.zeroize();
 
-    let bundle = sign_plugin(&manifest, &wasm_bytes, &secret_hex)?;
+    let bundle_res = sign_plugin(&manifest, &wasm_bytes, &secret_hex);
+    secret_hex.zeroize();
+    let bundle = bundle_res?;
+
     manifest.sha256 = Some(bundle.sha256.clone());
     manifest.public_key = Some(bundle.public_key.clone());
     manifest.signature = Some(bundle.signature.clone());
 
     let serialized = toml::to_string_pretty(&manifest)
         .map_err(|e| format!("Failed to serialize plugin.toml: {e}"))?;
-    fs::write(&manifest_path, serialized)
+    atomic_write_private(&manifest_path, serialized.as_bytes())
         .map_err(|e| format!("Failed to update {}: {e}", manifest_path.display()))?;
 
     println!("Signed plugin `{}` v{}", manifest.id, manifest.version);
@@ -105,12 +117,14 @@ fn cmd_sign(plugin_dir: &Path, key_file: &Path) -> Result<(), String> {
 
 fn cmd_verify(plugin_dir: &Path) -> Result<(), String> {
     let manifest_path = plugin_dir.join("plugin.toml");
-    let raw = fs::read_to_string(&manifest_path)
+    let raw_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
         .map_err(|e| format!("Could not read {}: {e}", manifest_path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| format!("{} is not valid UTF-8", manifest_path.display()))?;
     let manifest = PluginManifest::parse_and_validate(&raw)?;
     let wasm_path = plugin_dir.join(&manifest.wasm);
-    let wasm_bytes =
-        fs::read(&wasm_path).map_err(|e| format!("Could not read {}: {e}", wasm_path.display()))?;
+    let wasm_bytes = read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES)
+        .map_err(|e| format!("Could not read {}: {e}", wasm_path.display()))?;
 
     match verify_plugin_package(&manifest, &wasm_bytes) {
         VerificationStatus::VerifiedSigned { sha256, public_key } => {

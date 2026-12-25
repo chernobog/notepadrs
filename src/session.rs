@@ -6,6 +6,12 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::document::{Document, LineEnding, TextEncoding};
+use crate::fs_util::{
+    atomic_write_private, ensure_private_dir, is_safe_single_filename, read_regular_file_bounded,
+};
+
+const MAX_SESSION_JSON_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Persisted UI preferences saved alongside open tabs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,7 +108,8 @@ impl SessionStore {
         self.root_dir.join("backups")
     }
 
-    /// Saves all open tabs (including unsaved scratchpads and dirty edits) atomically.
+    /// Saves all open tabs (including unsaved scratchpads and dirty edits) atomically
+    /// with owner-only permissions on Unix.
     pub fn save(
         &self,
         documents: &[Document],
@@ -112,7 +119,7 @@ impl SessionStore {
         settings: &AppSettings,
     ) -> io::Result<()> {
         let backups_dir = self.backups_dir();
-        fs::create_dir_all(&backups_dir)?;
+        ensure_private_dir(&backups_dir)?;
 
         let mut session_tabs = Vec::with_capacity(documents.len());
         let mut active_backups = Vec::new();
@@ -121,7 +128,7 @@ impl SessionStore {
             let backup_filename = if doc.needs_backup() {
                 let filename = format!("tab_{}.txt", doc.id);
                 let backup_path = backups_dir.join(&filename);
-                atomic_write(&backup_path, doc.content.as_bytes())?;
+                atomic_write_private(&backup_path, doc.content.as_bytes())?;
                 active_backups.push(filename.clone());
                 Some(filename)
             } else {
@@ -145,7 +152,7 @@ impl SessionStore {
         if let Ok(entries) = fs::read_dir(&backups_dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".txt") && !active_backups.contains(&name) {
+                if is_valid_backup_filename(&name) && !active_backups.contains(&name) {
                     let _ = fs::remove_file(entry.path());
                 }
             }
@@ -161,13 +168,15 @@ impl SessionStore {
 
         let json = serde_json::to_string_pretty(&state)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        atomic_write(&self.session_file(), json.as_bytes())?;
+        atomic_write_private(&self.session_file(), json.as_bytes())?;
         Ok(())
     }
 
     /// Loads the previous session, restoring both unsaved scratchpads and disk-backed files.
     pub fn load(&self) -> Option<RestoredSession> {
-        let raw = fs::read_to_string(self.session_file()).ok()?;
+        let raw_bytes =
+            read_regular_file_bounded(&self.session_file(), MAX_SESSION_JSON_BYTES).ok()?;
+        let raw = String::from_utf8(raw_bytes).ok()?;
         let state: SessionState = serde_json::from_str(&raw).ok()?;
 
         let backups_dir = self.backups_dir();
@@ -175,7 +184,14 @@ impl SessionStore {
 
         for tab in state.tabs {
             let content = if let Some(ref backup_name) = tab.backup_filename {
-                fs::read_to_string(backups_dir.join(backup_name)).ok()
+                // Strictly validate backup_filename to prevent arbitrary file reads via crafted session.json.
+                if !is_valid_backup_filename(backup_name) {
+                    continue;
+                }
+                let backup_path = backups_dir.join(backup_name);
+                read_regular_file_bounded(&backup_path, MAX_BACKUP_FILE_BYTES)
+                    .ok()
+                    .and_then(|b| String::from_utf8(b).ok())
             } else if let Some(ref disk_path) = tab.path {
                 Document::open_from_path(tab.id, disk_path.clone(), tab.language.clone())
                     .ok()
@@ -185,7 +201,7 @@ impl SessionStore {
             };
 
             let Some(content) = content else {
-                // Skip files that were deleted externally while clean.
+                // Skip files that were deleted externally while clean or had invalid backup refs.
                 continue;
             };
 
@@ -221,12 +237,18 @@ impl SessionStore {
     }
 }
 
-/// Writes to a temporary sibling file then renames into place to prevent partial/corrupt writes.
-fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+/// Validates that a session backup filename strictly matches `tab_<digits>.txt`.
+fn is_valid_backup_filename(name: &str) -> bool {
+    if !is_safe_single_filename(name) {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix("tab_") else {
+        return false;
+    };
+    let Some(digits) = rest.strip_suffix(".txt") else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -289,5 +311,34 @@ mod tests {
             "# Original\nUpdated in memory!"
         );
         assert!(restored.documents[2].is_dirty);
+    }
+
+    #[test]
+    fn rejects_session_backup_path_traversal() {
+        let dir = tempdir().unwrap();
+        let secret = dir.path().join("secret.txt");
+        fs::write(&secret, "TOP_SECRET").unwrap();
+
+        let store = SessionStore::with_root(dir.path().join("session"));
+        fs::create_dir_all(store.backups_dir()).unwrap();
+        let malicious_session = r#"{
+            "active_tab": 0,
+            "next_tab_id": 2,
+            "next_untitled_number": 2,
+            "settings": {},
+            "tabs": [{
+                "id": 1,
+                "title": "loot",
+                "path": null,
+                "backup_filename": "../../secret.txt",
+                "is_dirty": true,
+                "line_ending": "Lf",
+                "encoding": "Utf8",
+                "language": "Plain Text",
+                "cursor_char_index": 0
+            }]
+        }"#;
+        fs::write(store.session_file(), malicious_session).unwrap();
+        assert!(store.load().is_none());
     }
 }

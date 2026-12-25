@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -20,15 +23,28 @@ jobs:
       - run: cargo fmt --all -- --check
 
   wasm-plugins:
-    name: Build Starter WASM Plugins
+    name: Build, Sign & Test Starter WASM Plugins
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
       - name: Build starter WASM plugins
         run: bash plugins/build_plugins.sh
+      - name: Sign & verify starter plugins with notepadrs-plugin-sign
+        run: |
+          TMP_KEY=$(mktemp /tmp/ci_plugin_XXXXXX.key)
+          rm -f "$TMP_KEY"
+          cargo run --bin notepadrs-plugin-sign -- keygen "$TMP_KEY"
+          cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools "$TMP_KEY"
+          cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
+          cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools "$TMP_KEY"
+          cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/json-base64-tools
+          rm -f "$TMP_KEY"
+      - name: Run starter WASM plugin end-to-end tests
+        run: cargo test --test starter_plugins
 
   check-test-build:
     name: Build & Test (${{ matrix.os }})

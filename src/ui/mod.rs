@@ -331,12 +331,35 @@ impl NotepadRsApp {
     }
 
     pub fn create_note_in_folder(&mut self, path: PathBuf) {
+        let Some(root) = self.settings.workspace_root.as_ref() else {
+            self.set_notice("Open a workspace folder before creating a note");
+            return;
+        };
+        let valid_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::fs_util::is_safe_single_filename);
+        if !valid_name || path.parent() != Some(root.as_path()) {
+            self.set_notice("Invalid note filename: must stay inside the open workspace folder");
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                self.set_notice("Refusing to create or open symlinked note path");
+                return;
+            }
+        }
         if !path.exists() {
             let heading = path
                 .file_stem()
                 .map(|s| format!("# {}\n\n", s.to_string_lossy()))
                 .unwrap_or_default();
-            if let Err(err) = fs::write(&path, heading) {
+            if let Err(err) = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, heading.as_bytes()))
+            {
                 self.set_notice(format!("Could not create note: {err}"));
                 return;
             }
@@ -362,10 +385,8 @@ impl NotepadRsApp {
             return;
         }
 
-        let first_line_hint = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| s.lines().next().map(str::to_owned))
-            .unwrap_or_default();
+        // Read at most 512 bytes for shebang language detection instead of loading the file twice.
+        let first_line_hint = read_first_line_hint(&path);
         let lang = self
             .highlighter
             .detect_language(Some(&path), &first_line_hint);
@@ -1675,6 +1696,19 @@ impl eframe::App for NotepadRsApp {
     }
 }
 
+fn read_first_line_hint(path: &std::path::Path) -> String {
+    use std::io::Read;
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut buf = Vec::with_capacity(512);
+    if file.take(512).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().next().unwrap_or("").to_owned()
+}
+
 fn remap_index_after_move(idx: usize, from: usize, to: usize) -> usize {
     if idx == from {
         to
@@ -1816,5 +1850,20 @@ mod tests {
             app.pending_left_cursor,
             Some((report.hits[0].char_start, report.hits[0].char_end))
         );
+    }
+
+    #[test]
+    fn create_note_in_folder_rejects_path_traversal() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("notes_ws");
+        fs::create_dir(&ws).unwrap();
+        let store = SessionStore::with_root(dir.path().join("session"));
+
+        let mut app = NotepadRsApp::new(vec![], store);
+        app.set_workspace_folder(ws.clone());
+
+        let escaped = ws.join("../escaped.md");
+        app.create_note_in_folder(escaped);
+        assert!(!dir.path().join("escaped.md").exists());
     }
 }

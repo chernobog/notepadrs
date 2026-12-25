@@ -140,6 +140,8 @@ fn build_regex(opts: &SearchOptions) -> Result<Regex, String> {
     RegexBuilder::new(&pattern)
         .case_insensitive(!opts.case_sensitive)
         .multi_line(true)
+        .size_limit(4 * 1024 * 1024)
+        .dfa_size_limit(4 * 1024 * 1024)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -352,7 +354,7 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
         .filter_entry(|e| !is_ignored_dir(e.path(), e.depth()));
 
     for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();

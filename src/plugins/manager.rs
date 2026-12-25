@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
 
-use crate::plugins::manifest::PluginManifest;
+use crate::fs_util::{atomic_write_private, ensure_private_dir, read_regular_file_bounded};
+use crate::plugins::manifest::{PluginManifest, MAX_MANIFEST_BYTES, MAX_WASM_BYTES};
 use crate::plugins::runtime::{execute_wasm_command, PluginInput, PluginOutput};
 use crate::plugins::security::{
     evaluate_trust, verify_plugin_package, LockedPluginEntry, PluginLockfile, TrustStatus,
@@ -43,7 +45,7 @@ impl PluginManager {
     pub fn with_root(data_root: PathBuf, safe_mode: bool) -> Self {
         let plugins_dir = data_root.join("plugins");
         let lockfile_path = data_root.join("plugins.lock.json");
-        let lockfile = PluginLockfile::load(&lockfile_path);
+        let (lockfile, lock_warning) = PluginLockfile::load_with_warning(&lockfile_path);
 
         let mut mgr = Self {
             plugins_dir,
@@ -54,6 +56,9 @@ impl PluginManager {
             safe_mode,
         };
         mgr.reload();
+        if let Some(warn) = lock_warning {
+            mgr.load_errors.insert(0, warn);
+        }
         mgr
     }
 
@@ -71,13 +76,21 @@ impl PluginManager {
         self.reevaluate_trust();
     }
 
-    /// Scans `plugins_dir` for `<subdir>/plugin.toml` bundles, verifies hashes & Ed25519 signatures,
-    /// and evaluates lockfile trust. Never executes plugin code during discovery.
+    /// Scans `plugins_dir` for `<plugin_id>/plugin.toml` bundles, rejecting symlinks, oversized
+    /// files, and directory-name/ID mismatches (preventing duplicate-ID shadowing).
+    /// Never executes plugin code during discovery.
     pub fn reload(&mut self) {
         self.plugins.clear();
         self.load_errors.clear();
 
-        if !self.plugins_dir.is_dir() {
+        let Ok(root_meta) = fs::symlink_metadata(&self.plugins_dir) else {
+            return;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            self.load_errors.push(format!(
+                "Plugins directory {} is a symlink or not a directory; refusing to scan",
+                self.plugins_dir.display()
+            ));
             return;
         }
 
@@ -85,23 +98,44 @@ impl PluginManager {
             return;
         };
 
-        let mut subdirs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut subdirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
         subdirs.sort();
 
+        let mut seen_ids = BTreeSet::new();
+
         for dir in subdirs {
-            let manifest_path = dir.join("plugin.toml");
-            if !manifest_path.is_file() {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                self.load_errors.push(format!(
+                    "Ignored symlinked plugin directory: {}",
+                    dir.display()
+                ));
                 continue;
             }
-            let raw_manifest = match fs::read_to_string(&manifest_path) {
-                Ok(s) => s,
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+
+            let manifest_path = dir.join("plugin.toml");
+            if fs::symlink_metadata(&manifest_path).is_err() {
+                continue;
+            }
+            let manifest_bytes = match read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
+            {
+                Ok(b) => b,
                 Err(e) => {
                     self.load_errors
-                        .push(format!("Failed to read {}: {e}", manifest_path.display()));
+                        .push(format!("Rejected {}: {e}", manifest_path.display()));
+                    continue;
+                }
+            };
+            let raw_manifest = match String::from_utf8(manifest_bytes) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.load_errors
+                        .push(format!("{} is not valid UTF-8", manifest_path.display()));
                     continue;
                 }
             };
@@ -113,12 +147,28 @@ impl PluginManager {
                     continue;
                 }
             };
+
+            // Enforce directory name == manifest.id so one directory can never shadow another plugin ID.
+            let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if dir_name != manifest.id {
+                self.load_errors.push(format!(
+                    "Rejected plugin `{}` in `{dir_name}`: folder name must match plugin id",
+                    manifest.id
+                ));
+                continue;
+            }
+            if !seen_ids.insert(manifest.id.clone()) {
+                self.load_errors
+                    .push(format!("Rejected duplicate plugin id `{}`", manifest.id));
+                continue;
+            }
+
             let wasm_path = dir.join(&manifest.wasm);
-            let wasm_bytes = match fs::read(&wasm_path) {
+            let wasm_bytes = match read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES) {
                 Ok(b) => b,
                 Err(e) => {
                     self.load_errors.push(format!(
-                        "Plugin `{}` missing WASM binary {}: {e}",
+                        "Plugin `{}` rejected WASM binary {}: {e}",
                         manifest.id,
                         wasm_path.display()
                     ));
@@ -144,16 +194,27 @@ impl PluginManager {
         }
     }
 
-    /// Installs a plugin folder into `plugins_dir/<plugin_id>`, keeping it in `PendingApproval`
-    /// until the user reviews its signature and capabilities and clicks Approve.
+    /// Installs a plugin folder into `plugins_dir/<plugin_id>`, rejecting symlinks, oversized
+    /// files, and tampered packages, and keeping it in `PendingApproval` until user review.
     pub fn install_from_folder(&mut self, src_dir: &Path) -> Result<String, String> {
+        let src_meta = fs::symlink_metadata(src_dir)
+            .map_err(|e| format!("Could not inspect source folder: {e}"))?;
+        if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+            return Err(
+                "Source plugin path must be a regular directory (not a symlink)".to_owned(),
+            );
+        }
+
         let manifest_path = src_dir.join("plugin.toml");
-        let raw = fs::read_to_string(&manifest_path)
-            .map_err(|e| format!("Could not read plugin.toml: {e}"))?;
+        let raw_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
+            .map_err(|e| format!("Could not safely read plugin.toml: {e}"))?;
+        let raw = String::from_utf8(raw_bytes)
+            .map_err(|_| "plugin.toml must be valid UTF-8".to_owned())?;
         let manifest = PluginManifest::parse_and_validate(&raw)?;
+
         let wasm_src = src_dir.join(&manifest.wasm);
-        let wasm_bytes =
-            fs::read(&wasm_src).map_err(|e| format!("Could not read {}: {e}", manifest.wasm))?;
+        let wasm_bytes = read_regular_file_bounded(&wasm_src, MAX_WASM_BYTES)
+            .map_err(|e| format!("Could not safely read {}: {e}", manifest.wasm))?;
 
         let verification = verify_plugin_package(&manifest, &wasm_bytes);
         if verification.is_hard_blocked() {
@@ -163,11 +224,22 @@ impl PluginManager {
             ));
         }
 
+        ensure_private_dir(&self.plugins_dir)
+            .map_err(|e| format!("Could not create plugins dir: {e}"))?;
         let dest_dir = self.plugins_dir.join(&manifest.id);
-        fs::create_dir_all(&dest_dir).map_err(|e| format!("Could not create plugin dir: {e}"))?;
-        fs::write(dest_dir.join("plugin.toml"), raw)
+        if dest_dir.parent() != Some(self.plugins_dir.as_path()) {
+            return Err("Invalid plugin destination path".to_owned());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to install into symlinked plugin directory".to_owned());
+            }
+        }
+        ensure_private_dir(&dest_dir).map_err(|e| format!("Could not create plugin dir: {e}"))?;
+
+        atomic_write_private(&dest_dir.join("plugin.toml"), raw.as_bytes())
             .map_err(|e| format!("Failed to write plugin.toml: {e}"))?;
-        fs::write(dest_dir.join(&manifest.wasm), wasm_bytes)
+        atomic_write_private(&dest_dir.join(&manifest.wasm), &wasm_bytes)
             .map_err(|e| format!("Failed to write {}: {e}", manifest.wasm))?;
 
         self.reload();
@@ -237,8 +309,8 @@ impl PluginManager {
         Ok(())
     }
 
-    /// Re-verifies the plugin on disk against `plugins.lock.json` (TOCTOU protection)
-    /// and executes the requested command inside a fresh `wasmi` sandbox.
+    /// Re-reads and re-verifies BOTH `plugin.toml` AND the `.wasm` binary from disk right before
+    /// execution (full TOCTOU protection) and executes the command inside a fresh `wasmi` sandbox.
     pub fn run_command(
         &mut self,
         plugin_id: &str,
@@ -258,12 +330,35 @@ impl PluginManager {
             return Err(format!("Plugin `{plugin_id}` not found"));
         };
 
-        // Re-read & re-verify from disk right before execution to defeat post-load file swaps.
-        let wasm_path = plugin.dir.join(&plugin.manifest.wasm);
-        let wasm_bytes =
-            fs::read(&wasm_path).map_err(|e| format!("Failed to read plugin WASM: {e}"))?;
-        let fresh_verification = verify_plugin_package(&plugin.manifest, &wasm_bytes);
-        let fresh_trust = evaluate_trust(&plugin.manifest, &fresh_verification, &self.lockfile);
+        // Re-check plugin directory is not a symlink.
+        let dir_meta = fs::symlink_metadata(&plugin.dir)
+            .map_err(|e| format!("Failed to inspect plugin dir: {e}"))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+            self.reload();
+            return Err(format!("Blocked symlinked plugin directory `{plugin_id}`"));
+        }
+
+        // Re-read & re-validate plugin.toml from disk to prevent post-load manifest swaps.
+        let manifest_path = plugin.dir.join("plugin.toml");
+        let manifest_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
+            .map_err(|e| format!("Failed to read plugin.toml: {e}"))?;
+        let manifest_str = String::from_utf8(manifest_bytes)
+            .map_err(|_| "plugin.toml is not valid UTF-8".to_owned())?;
+        let fresh_manifest = PluginManifest::parse_and_validate(&manifest_str)?;
+        if fresh_manifest.id != plugin_id {
+            self.reload();
+            return Err(format!(
+                "Execution blocked: plugin.toml id changed from `{plugin_id}` to `{}`",
+                fresh_manifest.id
+            ));
+        }
+
+        // Re-read & re-verify WASM binary from disk.
+        let wasm_path = plugin.dir.join(&fresh_manifest.wasm);
+        let wasm_bytes = read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES)
+            .map_err(|e| format!("Failed to read plugin WASM: {e}"))?;
+        let fresh_verification = verify_plugin_package(&fresh_manifest, &wasm_bytes);
+        let fresh_trust = evaluate_trust(&fresh_manifest, &fresh_verification, &self.lockfile);
         if !fresh_trust.can_execute() {
             self.reload();
             return Err(format!(
@@ -271,8 +366,7 @@ impl PluginManager {
             ));
         }
 
-        let command = plugin
-            .manifest
+        let command = fresh_manifest
             .commands
             .iter()
             .find(|c| c.id == command_id)
@@ -289,7 +383,7 @@ impl PluginManager {
             &wasm_bytes,
             &command.export,
             &approved_caps,
-            &plugin.manifest.limits,
+            &fresh_manifest.limits,
             input,
         )
         .map_err(|e| e.to_string())
@@ -303,14 +397,9 @@ mod tests {
     use crate::plugins::security::{generate_keypair, sign_plugin};
     use tempfile::tempdir;
 
-    #[test]
-    fn install_approve_execute_and_detect_disk_tampering() {
-        let dir = tempdir().unwrap();
-        let data_root = dir.path().join("data");
-        let staging = dir.path().join("staging_plugin");
-        fs::create_dir_all(&staging).unwrap();
-
-        let wat = r#"
+    fn sample_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"
             (module
               (import "notepadrs" "host_write_output" (func $write (param i32 i32) (result i32)))
               (memory (export "memory") 1)
@@ -323,8 +412,19 @@ mod tests {
                 i32.const 0
               )
             )
-        "#;
-        let wasm_bytes = wat.as_bytes();
+        "#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn install_approve_execute_and_detect_disk_tampering_of_wasm_and_manifest() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let staging = dir.path().join("staging_plugin");
+        fs::create_dir_all(&staging).unwrap();
+
+        let wasm_bytes = sample_wasm();
         let keys = generate_keypair().unwrap();
 
         let unsigned_toml = r#"
@@ -340,7 +440,7 @@ title = "Run Demo"
 export = "cmd_test"
 "#;
         let mut manifest = PluginManifest::parse_and_validate(unsigned_toml).unwrap();
-        let sig = sign_plugin(&manifest, wasm_bytes, &keys.secret_key_hex).unwrap();
+        let sig = sign_plugin(&manifest, &wasm_bytes, &keys.secret_key_hex).unwrap();
         manifest.sha256 = Some(sig.sha256);
         manifest.public_key = Some(sig.public_key);
         manifest.signature = Some(sig.signature);
@@ -350,7 +450,7 @@ export = "cmd_test"
             toml::to_string_pretty(&manifest).unwrap(),
         )
         .unwrap();
-        fs::write(staging.join("plugin.wasm"), wasm_bytes).unwrap();
+        fs::write(staging.join("plugin.wasm"), &wasm_bytes).unwrap();
 
         let mut mgr = PluginManager::with_root(data_root, false);
         let id = mgr.install_from_folder(&staging).unwrap();
@@ -371,9 +471,23 @@ export = "cmd_test"
         let out = mgr.run_command(&id, "run", &input).unwrap();
         assert_eq!(out.replacement.unwrap().1, "SIGNED_OK");
 
-        // Post-approval tampering on disk is caught at execution time (TOCTOU protection)!
+        // Post-approval manifest tampering on disk (e.g. changing command export) is caught at run time!
+        let installed_toml = mgr.plugins_dir().join(&id).join("plugin.toml");
+        let mut tampered_manifest = manifest.clone();
+        tampered_manifest.commands[0].export = "cmd_hijack".to_owned();
+        fs::write(
+            &installed_toml,
+            toml::to_string_pretty(&tampered_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(mgr.run_command(&id, "run", &input).is_err());
+        assert!(matches!(mgr.plugins[0].trust, TrustStatus::Tampered(_)));
+
+        // Restore valid manifest, then tamper WASM bytes -> also caught!
+        fs::write(&installed_toml, toml::to_string_pretty(&manifest).unwrap()).unwrap();
+        mgr.reload();
         let installed_wasm = mgr.plugins_dir().join(&id).join("plugin.wasm");
-        fs::write(&installed_wasm, b"tampered bytes").unwrap();
+        fs::write(&installed_wasm, b"\0asmtampered").unwrap();
         assert!(mgr.run_command(&id, "run", &input).is_err());
         assert!(matches!(mgr.plugins[0].trust, TrustStatus::Tampered(_)));
 
@@ -381,5 +495,36 @@ export = "cmd_test"
         assert!(!mgr.lockfile.plugins[&id]
             .approved_capabilities
             .contains(&PluginCapability::UiStatusNotice));
+    }
+
+    #[test]
+    fn rejects_mismatched_folder_name_to_prevent_duplicate_id_shadowing() {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let wrong_dir = data_root.join("plugins").join("a_shadow_dir");
+        fs::create_dir_all(&wrong_dir).unwrap();
+
+        let wasm_bytes = sample_wasm();
+        let raw_toml = r#"
+id = "io.notepadrs.real"
+name = "Shadow"
+version = "0.1.0"
+wasm = "plugin.wasm"
+capabilities = ["document:read_active"]
+
+[[commands]]
+id = "run"
+title = "Run"
+export = "cmd_test"
+"#;
+        fs::write(wrong_dir.join("plugin.toml"), raw_toml).unwrap();
+        fs::write(wrong_dir.join("plugin.wasm"), &wasm_bytes).unwrap();
+
+        let mgr = PluginManager::with_root(data_root, false);
+        assert!(mgr.plugins.is_empty());
+        assert!(mgr
+            .load_errors
+            .iter()
+            .any(|e| e.contains("folder name must match plugin id")));
     }
 }

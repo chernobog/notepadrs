@@ -142,9 +142,12 @@ pub fn show_sidebar(
                             } else {
                                 format!("{trimmed}.md")
                             };
-                            action = Some(SidebarAction::CreateNoteInFolder(root.join(file_name)));
-                            state.creating_note = false;
-                            state.new_note_name.clear();
+                            if crate::fs_util::is_safe_single_filename(&file_name) {
+                                action =
+                                    Some(SidebarAction::CreateNoteInFolder(root.join(file_name)));
+                                state.creating_note = false;
+                                state.new_note_name.clear();
+                            }
                         }
                     }
                 });

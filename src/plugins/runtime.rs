@@ -4,7 +4,8 @@ use std::fmt;
 use wasmi::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::plugins::manifest::{
-    PluginCapability, PluginLimits, HOST_MAX_NOTICE_BYTES, HOST_MAX_OUTPUT_BYTES,
+    is_control_or_bidi, PluginCapability, PluginLimits, HOST_MAX_NOTICE_BYTES,
+    HOST_MAX_OUTPUT_BYTES,
 };
 
 /// Host ABI error codes returned to WASM plugins.
@@ -13,6 +14,11 @@ pub const ABI_ERR_PERMISSION_DENIED: i32 = -403;
 pub const ABI_ERR_INVALID_ARG: i32 = -400;
 pub const ABI_ERR_TOO_LARGE: i32 = -413;
 pub const ABI_ERR_INVALID_UTF8: i32 = -422;
+pub const ABI_ERR_OUT_OF_FUEL: i32 = -429;
+
+/// Base fuel charged per host ABI call plus per 64 bytes copied across the sandbox boundary.
+const HOST_CALL_BASE_FUEL: u64 = 100;
+const HOST_BYTES_PER_FUEL: usize = 64;
 
 /// Input context provided to a sandboxed plugin command.
 #[derive(Debug, Clone)]
@@ -96,6 +102,7 @@ struct SandboxState {
     output_text: Option<String>,
     notice: Option<String>,
     denied_capability: Option<PluginCapability>,
+    host_fuel_exhausted: bool,
 }
 
 impl SandboxState {
@@ -126,14 +133,21 @@ impl SandboxState {
             PluginCapability::DocumentEditActive
         }
     }
+
+    fn record_denial(&mut self, cap: PluginCapability) {
+        if self.denied_capability.is_none() {
+            self.denied_capability = Some(cap);
+        }
+    }
 }
 
 /// Executes a single exported command function inside a fresh, memory- & fuel-bounded `wasmi` sandbox.
 ///
 /// Security guarantees:
+/// - Binary `.wasm` header (`\0asm`) required; text WAT parsing is disabled in production builds.
 /// - Zero WASI, filesystem, network, env, or process imports are registered.
 /// - Only the narrow `"notepadrs"` host ABI is linked, gated by `approved_capabilities`.
-/// - Hard CPU fuel ceiling and linear memory ceiling prevent freezes and OOM attacks.
+/// - Hard CPU fuel ceiling (including host ABI call/copy costs) and linear memory ceiling prevent DoS.
 /// - Fresh `Store` per call ensures zero hidden state persistence across invocations.
 pub fn execute_wasm_command(
     wasm_bytes: &[u8],
@@ -142,6 +156,12 @@ pub fn execute_wasm_command(
     limits: &PluginLimits,
     input: &PluginInput,
 ) -> Result<PluginOutput, PluginRuntimeError> {
+    if !wasm_bytes.starts_with(b"\0asm") {
+        return Err(PluginRuntimeError::InvalidModule(
+            "expected binary WebAssembly module (missing \\0asm magic header)".to_owned(),
+        ));
+    }
+
     let mut config = Config::default();
     config.consume_fuel(true);
     let engine = Engine::new(&config);
@@ -163,6 +183,7 @@ pub fn execute_wasm_command(
     let max_memory_bytes = limits.effective_memory_bytes();
     let max_fuel = limits.effective_fuel();
 
+    // Defense-in-depth: only populate guest-readable bytes if the corresponding read capability is granted.
     let (effective_input, input_is_selection) = match &input.selection_text {
         Some(sel)
             if !sel.is_empty()
@@ -170,7 +191,10 @@ pub fn execute_wasm_command(
         {
             (sel.as_bytes().to_vec(), true)
         }
-        _ => (input.document_text.as_bytes().to_vec(), false),
+        _ if approved_capabilities.contains(&PluginCapability::DocumentReadActive) => {
+            (input.document_text.as_bytes().to_vec(), false)
+        }
+        _ => (Vec::new(), false),
     };
 
     let store_limits = StoreLimitsBuilder::new()
@@ -190,6 +214,7 @@ pub fn execute_wasm_command(
         output_text: None,
         notice: None,
         denied_capability: None,
+        host_fuel_exhausted: false,
     };
 
     let mut store = Store::new(&engine, state);
@@ -216,6 +241,10 @@ pub fn execute_wasm_command(
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let fuel_consumed = max_fuel.saturating_sub(remaining_fuel);
     let final_state = store.into_data();
+
+    if final_state.host_fuel_exhausted {
+        return Err(PluginRuntimeError::FuelExhausted { max_fuel });
+    }
 
     if let Some(denied) = final_state.denied_capability {
         return Err(PluginRuntimeError::CapabilityDenied(denied));
@@ -244,12 +273,44 @@ pub fn execute_wasm_command(
     })
 }
 
+/// Charges fuel for host ABI work so a plugin cannot bypass CPU metering via tight host-call loops.
+fn charge_host_fuel(caller: &mut Caller<'_, SandboxState>, bytes: usize) -> bool {
+    let cost = HOST_CALL_BASE_FUEL.saturating_add((bytes / HOST_BYTES_PER_FUEL) as u64);
+    let remaining = caller.get_fuel().unwrap_or(0);
+    if remaining < cost {
+        let _ = caller.set_fuel(0);
+        caller.data_mut().host_fuel_exhausted = true;
+        return false;
+    }
+    let _ = caller.set_fuel(remaining - cost);
+    true
+}
+
+/// Strips control characters and BiDi override characters from plugin-supplied notices.
+fn sanitize_notice(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|&c| !is_control_or_bidi(c))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
 fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRuntimeError> {
     linker
         .func_wrap(
             "notepadrs",
             "host_has_selection",
-            |caller: Caller<'_, SandboxState>| -> i32 {
+            |mut caller: Caller<'_, SandboxState>| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 let st = caller.data();
                 if st.input_is_selection && st.has_cap(PluginCapability::SelectionRead) {
                     1
@@ -265,9 +326,13 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
             "notepadrs",
             "host_input_len",
             |mut caller: Caller<'_, SandboxState>| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 let st = caller.data_mut();
                 if !st.can_read_input() {
-                    st.denied_capability = Some(st.required_read_cap());
+                    let req = st.required_read_cap();
+                    st.record_denial(req);
                     return ABI_ERR_PERMISSION_DENIED;
                 }
                 i32::try_from(st.effective_input.len()).unwrap_or(ABI_ERR_TOO_LARGE)
@@ -285,21 +350,29 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 }
                 if !caller.data().can_read_input() {
                     let req = caller.data().required_read_cap();
-                    caller.data_mut().denied_capability = Some(req);
+                    caller.data_mut().record_denial(req);
                     return ABI_ERR_PERMISSION_DENIED;
                 }
                 let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                     return ABI_ERR_INVALID_ARG;
                 };
 
-                let input_bytes = caller.data().effective_input.clone();
-                let to_copy = input_bytes.len().min(max_len as usize);
-                if memory
-                    .write(&mut caller, dst_ptr as usize, &input_bytes[..to_copy])
-                    .is_err()
-                {
+                let to_copy = caller.data().effective_input.len().min(max_len as usize);
+                if !charge_host_fuel(&mut caller, to_copy) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+
+                let dst = dst_ptr as usize;
+                let Some(end) = dst.checked_add(to_copy) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+
+                // Zero-copy direct transfer into guest linear memory without cloning effective_input.
+                let (mem_bytes, state) = memory.data_and_store_mut(&mut caller);
+                if end > mem_bytes.len() {
                     return ABI_ERR_INVALID_ARG;
                 }
+                mem_bytes[dst..end].copy_from_slice(&state.effective_input[..to_copy]);
                 i32::try_from(to_copy).unwrap_or(ABI_ERR_TOO_LARGE)
             },
         )
@@ -315,7 +388,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 }
                 let req = caller.data().required_write_cap();
                 if !caller.data().has_cap(req) {
-                    caller.data_mut().denied_capability = Some(req);
+                    caller.data_mut().record_denial(req);
                     return ABI_ERR_PERMISSION_DENIED;
                 }
                 let byte_len = len as usize;
@@ -325,13 +398,26 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                     return ABI_ERR_INVALID_ARG;
                 };
-                let mut buf = vec![0u8; byte_len];
-                if memory.read(&caller, src_ptr as usize, &mut buf).is_err() {
+
+                // Bounds-check against guest linear memory BEFORE allocating host buffer or charging copy.
+                let src = src_ptr as usize;
+                let Some(end) = src.checked_add(byte_len) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+                if end > memory.data_size(&caller) {
                     return ABI_ERR_INVALID_ARG;
                 }
-                match String::from_utf8(buf) {
+                if !charge_host_fuel(&mut caller, byte_len) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+
+                let slice = &memory.data(&caller)[src..end];
+                match std::str::from_utf8(slice) {
                     Ok(s) => {
-                        caller.data_mut().output_text = Some(s);
+                        let owned = s.to_owned();
+                        if caller.data().denied_capability.is_none() {
+                            caller.data_mut().output_text = Some(owned);
+                        }
                         ABI_OK
                     }
                     Err(_) => ABI_ERR_INVALID_UTF8,
@@ -349,20 +435,34 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                     return ABI_ERR_INVALID_ARG;
                 }
                 if !caller.data().has_cap(PluginCapability::UiStatusNotice) {
-                    caller.data_mut().denied_capability = Some(PluginCapability::UiStatusNotice);
+                    caller
+                        .data_mut()
+                        .record_denial(PluginCapability::UiStatusNotice);
                     return ABI_ERR_PERMISSION_DENIED;
                 }
                 let byte_len = (len as usize).min(HOST_MAX_NOTICE_BYTES);
                 let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
                     return ABI_ERR_INVALID_ARG;
                 };
-                let mut buf = vec![0u8; byte_len];
-                if memory.read(&caller, src_ptr as usize, &mut buf).is_err() {
+
+                let src = src_ptr as usize;
+                let Some(end) = src.checked_add(byte_len) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+                if end > memory.data_size(&caller) {
                     return ABI_ERR_INVALID_ARG;
                 }
-                match String::from_utf8(buf) {
+                if !charge_host_fuel(&mut caller, byte_len) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+
+                let slice = &memory.data(&caller)[src..end];
+                match std::str::from_utf8(slice) {
                     Ok(s) => {
-                        caller.data_mut().notice = Some(s);
+                        let clean = sanitize_notice(s);
+                        if !clean.is_empty() {
+                            caller.data_mut().notice = Some(clean);
+                        }
                         ABI_OK
                     }
                     Err(_) => ABI_ERR_INVALID_UTF8,
@@ -394,9 +494,31 @@ fn classify_wasmi_error(err: wasmi::Error, max_fuel: u64) -> PluginRuntimeError 
 mod tests {
     use super::*;
 
+    fn compile_wat(src: &str) -> Vec<u8> {
+        wat::parse_str(src).expect("valid test WAT")
+    }
+
+    #[test]
+    fn rejects_raw_wat_text_in_production_runtime() {
+        let wat_text = br#"(module (func (export "cmd") (result i32) i32.const 0))"#;
+        let err = execute_wasm_command(
+            wat_text,
+            "cmd",
+            &BTreeSet::new(),
+            &PluginLimits::default(),
+            &PluginInput {
+                document_text: String::new(),
+                selection_text: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, PluginRuntimeError::InvalidModule(_)));
+    }
+
     #[test]
     fn terminates_infinite_loop_via_fuel_metering() {
-        let wat = r#"
+        let wasm = compile_wat(
+            r#"
             (module
               (memory (export "memory") 1)
               (func (export "cmd_hang") (result i32)
@@ -406,13 +528,14 @@ mod tests {
                 i32.const 0
               )
             )
-        "#;
+        "#,
+        );
         let limits = PluginLimits {
             max_memory_mb: 1,
             max_fuel: 25_000,
         };
         let err = execute_wasm_command(
-            wat.as_bytes(),
+            &wasm,
             "cmd_hang",
             &BTreeSet::new(),
             &limits,
@@ -427,7 +550,8 @@ mod tests {
 
     #[test]
     fn blocks_unauthorized_wasi_imports() {
-        let wat = r#"
+        let wasm = compile_wat(
+            r#"
             (module
               (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
               (memory (export "memory") 1)
@@ -437,9 +561,10 @@ mod tests {
                 i32.const 0
               )
             )
-        "#;
+        "#,
+        );
         let err = execute_wasm_command(
-            wat.as_bytes(),
+            &wasm,
             "cmd_evil",
             &BTreeSet::new(),
             &PluginLimits::default(),
@@ -455,20 +580,22 @@ mod tests {
     #[test]
     fn blocks_memory_bomb_exceeding_sandbox_limit() {
         // Declares initial memory of 64 pages = 4 MB while sandbox limit is 1 MB.
-        let wat = r#"
+        let wasm = compile_wat(
+            r#"
             (module
               (memory (export "memory") 64)
               (func (export "cmd_oom") (result i32)
                 i32.const 0
               )
             )
-        "#;
+        "#,
+        );
         let limits = PluginLimits {
             max_memory_mb: 1,
             max_fuel: 100_000,
         };
         let err = execute_wasm_command(
-            wat.as_bytes(),
+            &wasm,
             "cmd_oom",
             &BTreeSet::new(),
             &limits,
@@ -486,7 +613,8 @@ mod tests {
 
     #[test]
     fn enforces_capability_denial_when_plugin_tries_ungranted_write() {
-        let wat = r#"
+        let wasm = compile_wat(
+            r#"
             (module
               (import "notepadrs" "host_write_output" (func $write (param i32 i32) (result i32)))
               (memory (export "memory") 1)
@@ -499,13 +627,14 @@ mod tests {
                 i32.const 0
               )
             )
-        "#;
+        "#,
+        );
         // Only grant read, NOT write!
         let mut caps = BTreeSet::new();
         caps.insert(PluginCapability::DocumentReadActive);
 
         let err = execute_wasm_command(
-            wat.as_bytes(),
+            &wasm,
             "cmd_overwrite",
             &caps,
             &PluginLimits::default(),
@@ -522,8 +651,53 @@ mod tests {
     }
 
     #[test]
+    fn rejects_out_of_bounds_write_without_allocating_and_sanitizes_bidi_notices() {
+        let wasm = compile_wat(
+            r#"
+            (module
+              (import "notepadrs" "host_write_output" (func $write (param i32 i32) (result i32)))
+              (import "notepadrs" "host_set_notice" (func $notice (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 0) "OK\e2\80\aeSPOOF\07\nLINE2")
+              (func (export "cmd_probe") (result i32)
+                ;; Attempt out-of-bounds 10 MB read from 64 KB linear memory -> must return -400 safely
+                i32.const 0
+                i32.const 10485760
+                call $write
+                drop
+                ;; Emit notice containing BiDi RLO (\u{202E}), BEL (\x07), and newline
+                i32.const 0
+                i32.const 17
+                call $notice
+                drop
+                i32.const 0
+              )
+            )
+        "#,
+        );
+        let mut caps = BTreeSet::new();
+        caps.insert(PluginCapability::DocumentEditActive);
+        caps.insert(PluginCapability::UiStatusNotice);
+
+        let out = execute_wasm_command(
+            &wasm,
+            "cmd_probe",
+            &caps,
+            &PluginLimits::default(),
+            &PluginInput {
+                document_text: String::new(),
+                selection_text: None,
+            },
+        )
+        .unwrap();
+        assert!(out.replacement.is_none());
+        assert_eq!(out.notice.as_deref(), Some("OKSPOOF LINE2"));
+    }
+
+    #[test]
     fn executes_valid_sandboxed_transform_with_notice() {
-        let wat = r#"
+        let wasm = compile_wat(
+            r#"
             (module
               (import "notepadrs" "host_write_output" (func $write (param i32 i32) (result i32)))
               (import "notepadrs" "host_set_notice" (func $notice (param i32 i32) (result i32)))
@@ -542,14 +716,15 @@ mod tests {
                 i32.const 0
               )
             )
-        "#;
+        "#,
+        );
         let mut caps = BTreeSet::new();
         caps.insert(PluginCapability::DocumentReadActive);
         caps.insert(PluginCapability::DocumentEditActive);
         caps.insert(PluginCapability::UiStatusNotice);
 
         let out = execute_wasm_command(
-            wat.as_bytes(),
+            &wasm,
             "cmd_hello",
             &caps,
             &PluginLimits::default(),

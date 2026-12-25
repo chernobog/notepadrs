@@ -129,9 +129,36 @@ impl Document {
         }
     }
 
-    /// Loads a document from disk, auto-detecting encoding and line endings.
+    /// Maximum file size opened directly into the in-memory editor buffer (64 MB).
+    pub const MAX_OPEN_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Loads a document from disk, enforcing size bounds and auto-detecting encoding and line endings.
     pub fn open_from_path(id: u64, path: PathBuf, detected_language: String) -> io::Result<Self> {
-        let bytes = fs::read(&path)?;
+        use std::io::Read;
+
+        let meta = fs::metadata(&path)?;
+        if meta.len() > Self::MAX_OPEN_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "File is too large ({} MB; limit is {} MB)",
+                    meta.len() / (1024 * 1024),
+                    Self::MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let file = fs::File::open(&path)?;
+        let mut bytes = Vec::with_capacity(meta.len().min(Self::MAX_OPEN_FILE_BYTES) as usize);
+        file.take(Self::MAX_OPEN_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if (bytes.len() as u64) > Self::MAX_OPEN_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "File grew past maximum allowed size while reading",
+            ));
+        }
+
         let (content, encoding, line_ending) = decode_bytes(&bytes);
         let title = path
             .file_name()
