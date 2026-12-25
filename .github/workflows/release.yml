@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-plugins:
+    name: Build Starter WASM Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Build starter WASM plugins
+        run: bash plugins/build_plugins.sh
+      - name: Sign starter plugins (when PLUGIN_SIGNING_KEY secret is set)
+        env:
+          PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
+        run: |
+          if [ -n "${PLUGIN_SIGNING_KEY}" ]; then
+            TMP_KEY=$(mktemp /tmp/release_plugin_XXXXXX.key)
+            chmod 600 "$TMP_KEY"
+            printf '%s\n' "$PLUGIN_SIGNING_KEY" > "$TMP_KEY"
+            cargo run --release --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools "$TMP_KEY"
+            cargo run --release --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
+            cargo run --release --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools "$TMP_KEY"
+            cargo run --release --bin notepadrs-plugin-sign -- verify plugins/dist/json-base64-tools
+            rm -f "$TMP_KEY"
+          else
+            echo "Note: PLUGIN_SIGNING_KEY repository secret is not set; packaging unsigned starter plugins."
+          fi
+      - name: Upload starter plugins artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: starter-plugins
+          path: plugins/dist/
+
+  build-binaries:
+    name: Build Release (${{ matrix.target }})
+    needs: build-plugins
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Download starter plugins
+        uses: actions/download-artifact@v4
+        with:
+          name: starter-plugins
+          path: plugins/dist
+      - name: Build release binaries
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          PKG="notepadrs-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/${PKG}/plugins"
+          cp "target/${{ matrix.target }}/release/notepadrs" "dist/${PKG}/"
+          cp "target/${{ matrix.target }}/release/notepadrs-plugin-sign" "dist/${PKG}/"
+          cp README.md "dist/${PKG}/"
+          cp -r plugins/dist/* "dist/${PKG}/plugins/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkg = "notepadrs-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$pkg/plugins" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/notepadrs.exe" "dist/$pkg/"
+          Copy-Item "target/${{ matrix.target }}/release/notepadrs-plugin-sign.exe" "dist/$pkg/"
+          Copy-Item "README.md" "dist/$pkg/"
+          Copy-Item -Recurse "plugins/dist/*" "dist/$pkg/plugins/"
+          Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip"
+      - name: Upload release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundle-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  publish-release:
+    name: Generate Checksums & Publish GitHub Release
+    needs: build-binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

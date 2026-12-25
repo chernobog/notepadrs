@@ -206,6 +206,10 @@ impl SessionStore {
             };
 
             let char_len = content.chars().count();
+            let disk_fingerprint = tab
+                .path
+                .as_deref()
+                .and_then(crate::document::DiskFingerprint::read);
             documents.push(Document {
                 id: tab.id,
                 title: tab.title,
@@ -217,6 +221,10 @@ impl SessionStore {
                 language: tab.language,
                 cursor_char_index: tab.cursor_char_index.min(char_len),
                 selection_char_range: None,
+                revision: 0,
+                undo: crate::document::UndoHistory::default(),
+                disk_fingerprint,
+                externally_modified: false,
             });
         }
 

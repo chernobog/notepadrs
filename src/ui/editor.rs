@@ -1,9 +1,14 @@
 use egui::text::{CCursor, CCursorRange};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, TextBuffer, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Stroke, TextBuffer, Ui, Vec2};
 
-use crate::document::{char_index_to_line_col, Document};
+use crate::document::{
+    auto_indent_newline, char_index_to_line_col, find_matching_bracket, indent_text, unindent_text,
+    Document,
+};
 use crate::search::SearchMatch;
 use crate::syntax::SyntaxHighlighter;
+
+const TAB_WIDTH: usize = 4;
 
 pub struct EditorRenderResult {
     pub text_changed: bool,
@@ -26,7 +31,54 @@ pub fn show_editor(
 ) -> EditorRenderResult {
     let edit_id = ui.make_persistent_id(("notepadrs_editor", pane_id, doc.id));
 
-    // Apply any pending programmatic cursor/selection jump (from Find, Search Results, or Go to Line).
+    let mut text_changed = false;
+    let mut interacted = false;
+
+    // Intercept Tab / Shift+Tab (block indent/unindent) and Enter (auto-indent) when this editor has focus.
+    let has_focus = ui.memory(|mem| mem.has_focus(edit_id));
+    if has_focus {
+        let mut do_indent = false;
+        let mut do_unindent = false;
+        let mut do_auto_enter = false;
+
+        ui.ctx().input_mut(|i| {
+            if i.consume_key(Modifiers::SHIFT, Key::Tab) {
+                do_unindent = true;
+            } else if i.consume_key(Modifiers::NONE, Key::Tab) {
+                do_indent = true;
+            } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                do_auto_enter = true;
+            }
+        });
+
+        let active_range = doc
+            .selection_char_range
+            .unwrap_or((doc.cursor_char_index, doc.cursor_char_index));
+
+        if do_indent {
+            let (updated, new_range) = indent_text(&doc.content, active_range, TAB_WIDTH);
+            doc.apply_edit(updated, Some(new_range.1));
+            *pending_cursor_select = Some(new_range);
+            text_changed = true;
+            interacted = true;
+        } else if do_unindent {
+            let (updated, new_range) = unindent_text(&doc.content, active_range, TAB_WIDTH);
+            if updated != doc.content {
+                doc.apply_edit(updated, Some(new_range.1));
+                *pending_cursor_select = Some(new_range);
+                text_changed = true;
+            }
+            interacted = true;
+        } else if do_auto_enter {
+            let (updated, new_caret) = auto_indent_newline(&doc.content, active_range, TAB_WIDTH);
+            doc.apply_edit(updated, Some(new_caret));
+            *pending_cursor_select = Some((new_caret, new_caret));
+            text_changed = true;
+            interacted = true;
+        }
+    }
+
+    // Apply any pending programmatic cursor/selection jump (from Find, Undo/Redo, Indent, Diagnostics, or Go to Line).
     let mut scroll_to_cursor = false;
     if let Some((start_char, end_char)) = pending_cursor_select.take() {
         let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
@@ -80,15 +132,17 @@ pub fn show_editor(
     let available_height = ui.available_height();
     let available_width = ui.available_width();
     let language = doc.language.clone();
-
-    let mut text_changed = false;
-    let mut interacted = false;
+    let bracket_pair = find_matching_bracket(&doc.content, doc.cursor_char_index);
 
     let scroll_area = if word_wrap {
         egui::ScrollArea::vertical()
     } else {
         egui::ScrollArea::both()
     };
+
+    // Snapshot before TextEdit mutates doc.content so typing is captured in Document::undo.
+    let pre_edit_content = doc.content.clone();
+    let pre_edit_cursor = doc.cursor_char_index;
 
     scroll_area
         .id_salt(("notepadrs_editor_scroll", pane_id, doc.id))
@@ -120,6 +174,7 @@ pub fn show_editor(
                         effective_wrap,
                         search_matches,
                         active_match,
+                        bracket_pair,
                     );
                     ui.painter().layout_job(job)
                 };
@@ -142,6 +197,11 @@ pub fn show_editor(
                 let output = text_edit.show(ui);
 
                 if output.response.changed() {
+                    if doc.content != pre_edit_content {
+                        doc.undo
+                            .push_typing_snapshot(pre_edit_content, pre_edit_cursor);
+                        doc.revision = doc.revision.wrapping_add(1);
+                    }
                     text_changed = true;
                 }
                 if output.response.clicked() || output.response.gained_focus() || text_changed {

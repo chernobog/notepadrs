@@ -3,6 +3,8 @@ name: CI
 on:
   push:
     branches: [main, master]
+    paths-ignore:
+      - '**.md'
   pull_request:
 
 permissions:
@@ -26,6 +28,15 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  security-audit:
+    name: Dependency & License Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources licenses
+
   wasm-plugins:
     name: Build, Sign & Test Starter WASM Plugins
     runs-on: ubuntu-latest
@@ -37,16 +48,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build starter WASM plugins
         run: bash plugins/build_plugins.sh
-      - name: Sign & verify starter plugins with notepadrs-plugin-sign
+      - name: Sign & verify starter plugins and sample registry
         run: |
           TMP_KEY=$(mktemp /tmp/ci_plugin_XXXXXX.key)
+          TMP_REG=$(mktemp /tmp/ci_registry_XXXXXX.json)
           rm -f "$TMP_KEY"
-          cargo run --bin notepadrs-plugin-sign -- keygen "$TMP_KEY"
+          PUB_KEY=$(cargo run --bin notepadrs-plugin-sign -- keygen "$TMP_KEY" | awk '/Public key:/ {print $3}')
           cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools "$TMP_KEY"
           cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
           cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools "$TMP_KEY"
           cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/json-base64-tools
-          rm -f "$TMP_KEY"
+          NOW=$(date +%s)
+          EXP=$((NOW + 86400))
+          cat > "$TMP_REG" <<EOF
+          {
+            "schema_version": 1,
+            "registry_id": "io.notepadrs.ci-smoke",
+            "name": "CI Smoke Registry",
+            "sequence": 1,
+            "issued_at_unix": $NOW,
+            "expires_at_unix": $EXP,
+            "entries": []
+          }
+          EOF
+          cargo run --bin notepadrs-plugin-sign -- sign-registry "$TMP_REG" "$TMP_KEY"
+          cargo run --bin notepadrs-plugin-sign -- verify-registry "$TMP_REG" "$PUB_KEY"
+          rm -f "$TMP_KEY" "$TMP_REG"
       - name: Run starter WASM plugin end-to-end tests
         run: cargo test --test starter_plugins
 

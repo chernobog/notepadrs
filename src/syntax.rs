@@ -22,6 +22,7 @@ struct CacheKey {
     wrap_width_bits: u32,
     matches_hash: u64,
     active_match: Option<usize>,
+    bracket_pair: Option<(usize, usize)>,
 }
 
 /// Syntax highlighting engine backed by `syntect` with single-entry frame memoization.
@@ -74,7 +75,6 @@ impl SyntaxHighlighter {
         if let Some(p) = path {
             if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
                 let lower = ext.to_ascii_lowercase();
-                // Map common extensions whose names may not be in syntect's default bundle.
                 let lookup_ext = match lower.as_str() {
                     "ts" | "tsx" | "mts" | "cts" | "mjs" | "cjs" => "js",
                     "jsx" => "js",
@@ -104,7 +104,8 @@ impl SyntaxHighlighter {
         "Plain Text".to_owned()
     }
 
-    /// Builds (or returns a cached) `egui::text::LayoutJob` with syntax colors and search highlights.
+    /// Builds (or returns a cached) `egui::text::LayoutJob` with syntax colors,
+    /// search match highlights, and matching bracket highlights.
     #[allow(clippy::too_many_arguments)]
     pub fn layout_job(
         &mut self,
@@ -115,6 +116,7 @@ impl SyntaxHighlighter {
         wrap_width: f32,
         matches: &[SearchMatch],
         active_match: Option<usize>,
+        bracket_pair: Option<(usize, usize)>,
     ) -> LayoutJob {
         let key = CacheKey {
             text_hash: hash_str(text),
@@ -125,6 +127,7 @@ impl SyntaxHighlighter {
             wrap_width_bits: wrap_width.to_bits(),
             matches_hash: hash_matches(matches),
             active_match,
+            bracket_pair,
         };
 
         if let Some((cached_key, cached_job)) = &self.cache {
@@ -141,6 +144,7 @@ impl SyntaxHighlighter {
             wrap_width,
             matches,
             active_match,
+            bracket_pair,
         );
         self.cache = Some((key, job.clone()));
         job
@@ -156,6 +160,7 @@ impl SyntaxHighlighter {
         wrap_width: f32,
         matches: &[SearchMatch],
         active_match: Option<usize>,
+        bracket_pair: Option<(usize, usize)>,
     ) -> LayoutJob {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
@@ -174,7 +179,7 @@ impl SyntaxHighlighter {
         // Fast path for Plain Text or very large documents (>500 KB) to keep typing responsive.
         let use_plain = language == "Plain Text" || text.len() > 512 * 1024;
         if use_plain {
-            append_with_search_highlights(
+            append_with_overlays(
                 &mut job,
                 text,
                 0,
@@ -182,6 +187,7 @@ impl SyntaxHighlighter {
                 dark_mode,
                 matches,
                 active_match,
+                bracket_pair,
             );
             return job;
         }
@@ -227,7 +233,7 @@ impl SyntaxHighlighter {
                             format.underline = egui::Stroke::new(1.0, fg);
                         }
 
-                        append_with_search_highlights(
+                        append_with_overlays(
                             &mut job,
                             slice,
                             byte_offset,
@@ -235,12 +241,13 @@ impl SyntaxHighlighter {
                             dark_mode,
                             matches,
                             active_match,
+                            bracket_pair,
                         );
                         byte_offset += slice.len();
                     }
                 }
                 Err(_) => {
-                    append_with_search_highlights(
+                    append_with_overlays(
                         &mut job,
                         line,
                         byte_offset,
@@ -248,6 +255,7 @@ impl SyntaxHighlighter {
                         dark_mode,
                         matches,
                         active_match,
+                        bracket_pair,
                     );
                     byte_offset += line.len();
                 }
@@ -255,6 +263,94 @@ impl SyntaxHighlighter {
         }
 
         job
+    }
+}
+
+/// Appends `slice` with both matching-bracket overlays and search-match overlays.
+#[allow(clippy::too_many_arguments)]
+fn append_with_overlays(
+    job: &mut LayoutJob,
+    slice: &str,
+    slice_byte_start: usize,
+    base_format: TextFormat,
+    dark_mode: bool,
+    matches: &[SearchMatch],
+    active_match: Option<usize>,
+    bracket_pair: Option<(usize, usize)>,
+) {
+    if slice.is_empty() {
+        return;
+    }
+    let slice_byte_end = slice_byte_start + slice.len();
+
+    // Fast path: if no bracket falls in this slice, go straight to search highlight overlay.
+    let bracket_in_slice = bracket_pair.is_some_and(|(a, b)| {
+        (a >= slice_byte_start && a < slice_byte_end)
+            || (b >= slice_byte_start && b < slice_byte_end)
+    });
+
+    if !bracket_in_slice {
+        append_with_search_highlights(
+            job,
+            slice,
+            slice_byte_start,
+            base_format,
+            dark_mode,
+            matches,
+            active_match,
+        );
+        return;
+    }
+
+    let bracket_bg = if dark_mode {
+        Color32::from_rgba_unmultiplied(105, 170, 255, 95)
+    } else {
+        Color32::from_rgb(198, 224, 255)
+    };
+    let (ba, bb) = bracket_pair.unwrap_or((usize::MAX, usize::MAX));
+
+    let mut positions = Vec::with_capacity(2);
+    if ba >= slice_byte_start && ba < slice_byte_end {
+        positions.push(ba);
+    }
+    if bb >= slice_byte_start && bb < slice_byte_end && bb != ba {
+        positions.push(bb);
+    }
+    positions.sort_unstable();
+
+    let mut cursor = slice_byte_start;
+    for bpos in positions {
+        if bpos > cursor {
+            let before = &slice[(cursor - slice_byte_start)..(bpos - slice_byte_start)];
+            append_with_search_highlights(
+                job,
+                before,
+                cursor,
+                base_format.clone(),
+                dark_mode,
+                matches,
+                active_match,
+            );
+        }
+        let b_end = (bpos + 1).min(slice_byte_end);
+        let brk = &slice[(bpos - slice_byte_start)..(b_end - slice_byte_start)];
+        let mut brk_fmt = base_format.clone();
+        brk_fmt.background = bracket_bg;
+        append_with_search_highlights(job, brk, bpos, brk_fmt, dark_mode, matches, active_match);
+        cursor = b_end;
+    }
+
+    if cursor < slice_byte_end {
+        let tail = &slice[(cursor - slice_byte_start)..];
+        append_with_search_highlights(
+            job,
+            tail,
+            cursor,
+            base_format,
+            dark_mode,
+            matches,
+            active_match,
+        );
     }
 }
 
@@ -392,6 +488,7 @@ mod tests {
             f32::INFINITY,
             &res.matches,
             Some(0),
+            Some((10, 40)),
         );
         assert_eq!(job.text, src);
         assert!(job.sections.len() > 1);

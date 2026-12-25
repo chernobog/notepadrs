@@ -1,11 +1,12 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
+use serde::Serialize;
 use wasmi::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 use crate::plugins::manifest::{
-    is_control_or_bidi, PluginCapability, PluginLimits, HOST_MAX_NOTICE_BYTES,
-    HOST_MAX_OUTPUT_BYTES,
+    is_control_or_bidi, PluginCapability, PluginLimits, HOST_MAX_DIAGNOSTICS,
+    HOST_MAX_DIAGNOSTIC_MESSAGE_BYTES, HOST_MAX_NOTICE_BYTES, HOST_MAX_OUTPUT_BYTES,
 };
 
 /// Host ABI error codes returned to WASM plugins.
@@ -20,12 +21,57 @@ pub const ABI_ERR_OUT_OF_FUEL: i32 = -429;
 const HOST_CALL_BASE_FUEL: u64 = 100;
 const HOST_BYTES_PER_FUEL: usize = 64;
 
+/// Privacy-preserving active document metadata (basename only — never full filesystem path!).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DocumentMetadata {
+    pub filename: String,
+    pub language: String,
+    pub cursor_line: u32,
+    pub cursor_col: u32,
+}
+
 /// Input context provided to a sandboxed plugin command.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PluginInput {
     /// Active selection if non-empty, otherwise full active document text (subject to capabilities).
     pub document_text: String,
     pub selection_text: Option<String>,
+    pub metadata: DocumentMetadata,
+}
+
+/// Severity of a structured diagnostic emitted by a plugin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl DiagnosticSeverity {
+    pub fn from_abi(code: i32) -> Self {
+        match code {
+            2 => Self::Error,
+            1 => Self::Warning,
+            _ => Self::Info,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Warning => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// A clickable diagnostic emitted by a sandboxed plugin into the Diagnostics panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub line: u32,
+    pub col: u32,
+    pub message: String,
 }
 
 /// How the plugin's returned text should be applied to the active editor tab.
@@ -40,6 +86,7 @@ pub enum OutputTarget {
 pub struct PluginOutput {
     pub replacement: Option<(OutputTarget, String)>,
     pub notice: Option<String>,
+    pub diagnostics: Vec<PluginDiagnostic>,
     pub fuel_consumed: u64,
 }
 
@@ -98,9 +145,11 @@ struct SandboxState {
     limits: StoreLimits,
     capabilities: BTreeSet<PluginCapability>,
     effective_input: Vec<u8>,
+    metadata_bytes: Vec<u8>,
     input_is_selection: bool,
     output_text: Option<String>,
     notice: Option<String>,
+    diagnostics: Vec<PluginDiagnostic>,
     denied_capability: Option<PluginCapability>,
     host_fuel_exhausted: bool,
 }
@@ -142,13 +191,6 @@ impl SandboxState {
 }
 
 /// Executes a single exported command function inside a fresh, memory- & fuel-bounded `wasmi` sandbox.
-///
-/// Security guarantees:
-/// - Binary `.wasm` header (`\0asm`) required; text WAT parsing is disabled in production builds.
-/// - Zero WASI, filesystem, network, env, or process imports are registered.
-/// - Only the narrow `"notepadrs"` host ABI is linked, gated by `approved_capabilities`.
-/// - Hard CPU fuel ceiling (including host ABI call/copy costs) and linear memory ceiling prevent DoS.
-/// - Fresh `Store` per call ensures zero hidden state persistence across invocations.
 pub fn execute_wasm_command(
     wasm_bytes: &[u8],
     export_name: &str,
@@ -197,6 +239,23 @@ pub fn execute_wasm_command(
         _ => (Vec::new(), false),
     };
 
+    // Only populate basename-only metadata JSON when `document:read_metadata` is granted.
+    let metadata_bytes = if approved_capabilities.contains(&PluginCapability::DocumentReadMetadata)
+    {
+        let safe_meta = DocumentMetadata {
+            filename: std::path::Path::new(&input.metadata.filename)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| input.metadata.filename.clone()),
+            language: input.metadata.language.clone(),
+            cursor_line: input.metadata.cursor_line,
+            cursor_col: input.metadata.cursor_col,
+        };
+        serde_json::to_vec(&safe_meta).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
     let store_limits = StoreLimitsBuilder::new()
         .memory_size(max_memory_bytes)
         .table_elements(2048)
@@ -210,9 +269,11 @@ pub fn execute_wasm_command(
         limits: store_limits,
         capabilities: approved_capabilities.clone(),
         effective_input,
+        metadata_bytes,
         input_is_selection,
         output_text: None,
         notice: None,
+        diagnostics: Vec::new(),
         denied_capability: None,
         host_fuel_exhausted: false,
     };
@@ -269,6 +330,7 @@ pub fn execute_wasm_command(
     Ok(PluginOutput {
         replacement,
         notice: final_state.notice,
+        diagnostics: final_state.diagnostics,
         fuel_consumed,
     })
 }
@@ -286,8 +348,8 @@ fn charge_host_fuel(caller: &mut Caller<'_, SandboxState>, bytes: usize) -> bool
     true
 }
 
-/// Strips control characters and BiDi override characters from plugin-supplied notices.
-fn sanitize_notice(raw: &str) -> String {
+/// Strips control characters and BiDi override characters from plugin-supplied strings.
+pub fn sanitize_ui_text(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c == '\n' || c == '\r' || c == '\t' {
@@ -367,12 +429,68 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                     return ABI_ERR_INVALID_ARG;
                 };
 
-                // Zero-copy direct transfer into guest linear memory without cloning effective_input.
                 let (mem_bytes, state) = memory.data_and_store_mut(&mut caller);
                 if end > mem_bytes.len() {
                     return ABI_ERR_INVALID_ARG;
                 }
                 mem_bytes[dst..end].copy_from_slice(&state.effective_input[..to_copy]);
+                i32::try_from(to_copy).unwrap_or(ABI_ERR_TOO_LARGE)
+            },
+        )
+        .map_err(|e| PluginRuntimeError::Trap(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "notepadrs",
+            "host_metadata_len",
+            |mut caller: Caller<'_, SandboxState>| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+                let st = caller.data_mut();
+                if !st.has_cap(PluginCapability::DocumentReadMetadata) {
+                    st.record_denial(PluginCapability::DocumentReadMetadata);
+                    return ABI_ERR_PERMISSION_DENIED;
+                }
+                i32::try_from(st.metadata_bytes.len()).unwrap_or(ABI_ERR_TOO_LARGE)
+            },
+        )
+        .map_err(|e| PluginRuntimeError::Trap(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "notepadrs",
+            "host_read_metadata",
+            |mut caller: Caller<'_, SandboxState>, dst_ptr: i32, max_len: i32| -> i32 {
+                if dst_ptr < 0 || max_len < 0 {
+                    return ABI_ERR_INVALID_ARG;
+                }
+                if !caller
+                    .data()
+                    .has_cap(PluginCapability::DocumentReadMetadata)
+                {
+                    caller
+                        .data_mut()
+                        .record_denial(PluginCapability::DocumentReadMetadata);
+                    return ABI_ERR_PERMISSION_DENIED;
+                }
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+
+                let to_copy = caller.data().metadata_bytes.len().min(max_len as usize);
+                if !charge_host_fuel(&mut caller, to_copy) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+                let dst = dst_ptr as usize;
+                let Some(end) = dst.checked_add(to_copy) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+                let (mem_bytes, state) = memory.data_and_store_mut(&mut caller);
+                if end > mem_bytes.len() {
+                    return ABI_ERR_INVALID_ARG;
+                }
+                mem_bytes[dst..end].copy_from_slice(&state.metadata_bytes[..to_copy]);
                 i32::try_from(to_copy).unwrap_or(ABI_ERR_TOO_LARGE)
             },
         )
@@ -399,7 +517,6 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                     return ABI_ERR_INVALID_ARG;
                 };
 
-                // Bounds-check against guest linear memory BEFORE allocating host buffer or charging copy.
                 let src = src_ptr as usize;
                 let Some(end) = src.checked_add(byte_len) else {
                     return ABI_ERR_INVALID_ARG;
@@ -459,9 +576,67 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 let slice = &memory.data(&caller)[src..end];
                 match std::str::from_utf8(slice) {
                     Ok(s) => {
-                        let clean = sanitize_notice(s);
+                        let clean = sanitize_ui_text(s);
                         if !clean.is_empty() {
                             caller.data_mut().notice = Some(clean);
+                        }
+                        ABI_OK
+                    }
+                    Err(_) => ABI_ERR_INVALID_UTF8,
+                }
+            },
+        )
+        .map_err(|e| PluginRuntimeError::Trap(e.to_string()))?;
+
+    linker
+        .func_wrap(
+            "notepadrs",
+            "host_emit_diagnostic",
+            |mut caller: Caller<'_, SandboxState>,
+             severity: i32,
+             line: i32,
+             col: i32,
+             msg_ptr: i32,
+             msg_len: i32|
+             -> i32 {
+                if msg_ptr < 0 || msg_len < 0 {
+                    return ABI_ERR_INVALID_ARG;
+                }
+                if !caller.data().has_cap(PluginCapability::UiDiagnostics) {
+                    caller
+                        .data_mut()
+                        .record_denial(PluginCapability::UiDiagnostics);
+                    return ABI_ERR_PERMISSION_DENIED;
+                }
+                if caller.data().diagnostics.len() >= HOST_MAX_DIAGNOSTICS {
+                    return ABI_ERR_TOO_LARGE;
+                }
+                let byte_len = (msg_len as usize).min(HOST_MAX_DIAGNOSTIC_MESSAGE_BYTES);
+                let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+                let src = msg_ptr as usize;
+                let Some(end) = src.checked_add(byte_len) else {
+                    return ABI_ERR_INVALID_ARG;
+                };
+                if end > memory.data_size(&caller) {
+                    return ABI_ERR_INVALID_ARG;
+                }
+                if !charge_host_fuel(&mut caller, byte_len) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
+
+                let slice = &memory.data(&caller)[src..end];
+                match std::str::from_utf8(slice) {
+                    Ok(s) => {
+                        let clean = sanitize_ui_text(s);
+                        if !clean.is_empty() && caller.data().denied_capability.is_none() {
+                            caller.data_mut().diagnostics.push(PluginDiagnostic {
+                                severity: DiagnosticSeverity::from_abi(severity),
+                                line: line.max(1) as u32,
+                                col: col.max(1) as u32,
+                                message: clean,
+                            });
                         }
                         ABI_OK
                     }
@@ -506,10 +681,7 @@ mod tests {
             "cmd",
             &BTreeSet::new(),
             &PluginLimits::default(),
-            &PluginInput {
-                document_text: String::new(),
-                selection_text: None,
-            },
+            &PluginInput::default(),
         )
         .unwrap_err();
         assert!(matches!(err, PluginRuntimeError::InvalidModule(_)));
@@ -539,10 +711,7 @@ mod tests {
             "cmd_hang",
             &BTreeSet::new(),
             &limits,
-            &PluginInput {
-                document_text: String::new(),
-                selection_text: None,
-            },
+            &PluginInput::default(),
         )
         .unwrap_err();
         assert!(matches!(err, PluginRuntimeError::FuelExhausted { .. }));
@@ -568,10 +737,7 @@ mod tests {
             "cmd_evil",
             &BTreeSet::new(),
             &PluginLimits::default(),
-            &PluginInput {
-                document_text: String::new(),
-                selection_text: None,
-            },
+            &PluginInput::default(),
         )
         .unwrap_err();
         assert!(matches!(err, PluginRuntimeError::UnauthorizedImport(_)));
@@ -579,7 +745,6 @@ mod tests {
 
     #[test]
     fn blocks_memory_bomb_exceeding_sandbox_limit() {
-        // Declares initial memory of 64 pages = 4 MB while sandbox limit is 1 MB.
         let wasm = compile_wat(
             r#"
             (module
@@ -599,10 +764,7 @@ mod tests {
             "cmd_oom",
             &BTreeSet::new(),
             &limits,
-            &PluginInput {
-                document_text: String::new(),
-                selection_text: None,
-            },
+            &PluginInput::default(),
         )
         .unwrap_err();
         assert!(matches!(
@@ -629,7 +791,6 @@ mod tests {
             )
         "#,
         );
-        // Only grant read, NOT write!
         let mut caps = BTreeSet::new();
         caps.insert(PluginCapability::DocumentReadActive);
 
@@ -640,7 +801,7 @@ mod tests {
             &PluginLimits::default(),
             &PluginInput {
                 document_text: "safe".to_owned(),
-                selection_text: None,
+                ..Default::default()
             },
         )
         .unwrap_err();
@@ -648,6 +809,55 @@ mod tests {
             err,
             PluginRuntimeError::CapabilityDenied(PluginCapability::DocumentEditActive)
         );
+    }
+
+    #[test]
+    fn metadata_exposes_basename_only_and_diagnostics_are_sanitized_and_capped() {
+        let wasm = compile_wat(
+            r#"
+            (module
+              (import "notepadrs" "host_metadata_len" (func $mlen (result i32)))
+              (import "notepadrs" "host_read_metadata" (func $mread (param i32 i32) (result i32)))
+              (import "notepadrs" "host_emit_diagnostic" (func $diag (param i32 i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "cmd_meta_diag") (result i32)
+                (local $len i32)
+                (local.set $len (call $mlen))
+                (drop (call $mread (i32.const 0) (local.get $len)))
+                (drop (call $diag (i32.const 2) (i32.const 7) (i32.const 3) (i32.const 0) (local.get $len)))
+                (i32.const 0)
+              )
+            )
+        "#,
+        );
+        let mut caps = BTreeSet::new();
+        caps.insert(PluginCapability::DocumentReadMetadata);
+        caps.insert(PluginCapability::UiDiagnostics);
+
+        let out = execute_wasm_command(
+            &wasm,
+            "cmd_meta_diag",
+            &caps,
+            &PluginLimits::default(),
+            &PluginInput {
+                metadata: DocumentMetadata {
+                    filename: "/home/alice/secrets/config.json".to_owned(),
+                    language: "JSON".to_owned(),
+                    cursor_line: 4,
+                    cursor_col: 9,
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.diagnostics.len(), 1);
+        assert_eq!(out.diagnostics[0].severity, DiagnosticSeverity::Error);
+        assert_eq!(out.diagnostics[0].line, 7);
+        assert_eq!(out.diagnostics[0].col, 3);
+        // Must contain basename "config.json" and NEVER leak "/home/alice/secrets"!
+        assert!(out.diagnostics[0].message.contains("config.json"));
+        assert!(!out.diagnostics[0].message.contains("alice"));
     }
 
     #[test]
@@ -660,12 +870,10 @@ mod tests {
               (memory (export "memory") 1)
               (data (i32.const 0) "OK\e2\80\aeSPOOF\07\nLINE2")
               (func (export "cmd_probe") (result i32)
-                ;; Attempt out-of-bounds 10 MB read from 64 KB linear memory -> must return -400 safely
                 i32.const 0
                 i32.const 10485760
                 call $write
                 drop
-                ;; Emit notice containing BiDi RLO (\u{202E}), BEL (\x07), and newline
                 i32.const 0
                 i32.const 17
                 call $notice
@@ -684,10 +892,7 @@ mod tests {
             "cmd_probe",
             &caps,
             &PluginLimits::default(),
-            &PluginInput {
-                document_text: String::new(),
-                selection_text: None,
-            },
+            &PluginInput::default(),
         )
         .unwrap();
         assert!(out.replacement.is_none());
@@ -730,7 +935,7 @@ mod tests {
             &PluginLimits::default(),
             &PluginInput {
                 document_text: "hello".to_owned(),
-                selection_text: None,
+                ..Default::default()
             },
         )
         .unwrap();

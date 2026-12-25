@@ -1,9 +1,16 @@
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
 use serde::{Deserialize, Serialize};
+
+const MAX_UNDO_ENTRIES: usize = 200;
+const MAX_UNDO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(750);
+const MAX_BRACKET_SCAN_BYTES: usize = 128 * 1024;
 
 /// Line ending style used when reading and saving a document.
 /// Internally, `Document::content` always uses `\n` (LF) for consistent editing.
@@ -84,6 +91,150 @@ impl TextEncoding {
     }
 }
 
+/// Snapshot of a file's on-disk `(modified, len)` used to detect external changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskFingerprint {
+    pub modified: SystemTime,
+    pub len: u64,
+}
+
+impl DiskFingerprint {
+    pub fn read(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some(Self {
+            modified,
+            len: meta.len(),
+        })
+    }
+}
+
+/// Snapshot stored inside a document's bounded undo/redo history.
+#[derive(Debug, Clone)]
+pub struct UndoSnapshot {
+    pub content: String,
+    pub cursor_char_index: usize,
+}
+
+/// Bounded undo/redo stack supporting coalesced typing and programmatic edits
+/// (Find/Replace All, Indent/Unindent, Duplicate Line, Markdown toggle, WASM plugins).
+#[derive(Debug, Clone, Default)]
+pub struct UndoHistory {
+    undo_stack: VecDeque<UndoSnapshot>,
+    redo_stack: Vec<UndoSnapshot>,
+    total_bytes: usize,
+    last_typing_push: Option<Instant>,
+}
+
+impl UndoHistory {
+    pub fn push_snapshot(&mut self, content: String, cursor_char_index: usize) {
+        if let Some(last) = self.undo_stack.back() {
+            if last.content == content {
+                return;
+            }
+        }
+        self.clear_redo();
+        self.push_undo_internal(UndoSnapshot {
+            content,
+            cursor_char_index,
+        });
+        self.last_typing_push = None;
+    }
+
+    /// Pushes a snapshot before a typing edit, coalescing rapid keystrokes within `UNDO_COALESCE_WINDOW`.
+    pub fn push_typing_snapshot(&mut self, prev_content: String, prev_cursor: usize) {
+        let now = Instant::now();
+        let within_window = self
+            .last_typing_push
+            .is_some_and(|ts| now.saturating_duration_since(ts) < UNDO_COALESCE_WINDOW);
+
+        self.clear_redo();
+        if within_window && !self.undo_stack.is_empty() {
+            self.last_typing_push = Some(now);
+            return;
+        }
+        if let Some(last) = self.undo_stack.back() {
+            if last.content == prev_content {
+                self.last_typing_push = Some(now);
+                return;
+            }
+        }
+        self.push_undo_internal(UndoSnapshot {
+            content: prev_content,
+            cursor_char_index: prev_cursor,
+        });
+        self.last_typing_push = Some(now);
+    }
+
+    pub fn undo(
+        &mut self,
+        current_content: &mut String,
+        current_cursor: &mut usize,
+    ) -> Option<usize> {
+        let prev = self.undo_stack.pop_back()?;
+        self.total_bytes = self.total_bytes.saturating_sub(prev.content.len());
+        let current_snap = UndoSnapshot {
+            content: std::mem::replace(current_content, prev.content),
+            cursor_char_index: *current_cursor,
+        };
+        self.total_bytes = self.total_bytes.saturating_add(current_snap.content.len());
+        self.redo_stack.push(current_snap);
+        *current_cursor = prev.cursor_char_index;
+        self.last_typing_push = None;
+        self.enforce_limits();
+        Some(prev.cursor_char_index)
+    }
+
+    pub fn redo(
+        &mut self,
+        current_content: &mut String,
+        current_cursor: &mut usize,
+    ) -> Option<usize> {
+        let next = self.redo_stack.pop()?;
+        self.total_bytes = self.total_bytes.saturating_sub(next.content.len());
+        let current_snap = UndoSnapshot {
+            content: std::mem::replace(current_content, next.content),
+            cursor_char_index: *current_cursor,
+        };
+        self.push_undo_internal(current_snap);
+        *current_cursor = next.cursor_char_index;
+        self.last_typing_push = None;
+        Some(next.cursor_char_index)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn push_undo_internal(&mut self, snap: UndoSnapshot) {
+        self.total_bytes = self.total_bytes.saturating_add(snap.content.len());
+        self.undo_stack.push_back(snap);
+        self.enforce_limits();
+    }
+
+    fn clear_redo(&mut self) {
+        for snap in self.redo_stack.drain(..) {
+            self.total_bytes = self.total_bytes.saturating_sub(snap.content.len());
+        }
+    }
+
+    fn enforce_limits(&mut self) {
+        while self.undo_stack.len() > MAX_UNDO_ENTRIES
+            || (self.total_bytes > MAX_UNDO_TOTAL_BYTES && self.undo_stack.len() > 1)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.content.len());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 /// Computed metrics for displaying in the Notepad++-style status bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DocumentStats {
@@ -110,6 +261,10 @@ pub struct Document {
     pub language: String,
     pub cursor_char_index: usize,
     pub selection_char_range: Option<(usize, usize)>,
+    pub revision: u64,
+    pub undo: UndoHistory,
+    pub disk_fingerprint: Option<DiskFingerprint>,
+    pub externally_modified: bool,
 }
 
 impl Document {
@@ -126,6 +281,10 @@ impl Document {
             language: "Plain Text".to_owned(),
             cursor_char_index: 0,
             selection_char_range: None,
+            revision: 0,
+            undo: UndoHistory::default(),
+            disk_fingerprint: None,
+            externally_modified: false,
         }
     }
 
@@ -159,6 +318,7 @@ impl Document {
             ));
         }
 
+        let disk_fingerprint = DiskFingerprint::read(&path);
         let (content, encoding, line_ending) = decode_bytes(&bytes);
         let title = path
             .file_name()
@@ -176,6 +336,10 @@ impl Document {
             language: detected_language,
             cursor_char_index: 0,
             selection_char_range: None,
+            revision: 0,
+            undo: UndoHistory::default(),
+            disk_fingerprint,
+            externally_modified: false,
         })
     }
 
@@ -188,7 +352,85 @@ impl Document {
             self.title = name.to_string_lossy().into_owned();
         }
         self.is_dirty = false;
+        self.disk_fingerprint = DiskFingerprint::read(path);
+        self.externally_modified = false;
         Ok(())
+    }
+
+    /// Reloads the document from its on-disk path, pushing an undo snapshot so reloading is reversible.
+    pub fn reload_from_disk(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "Document is not backed by a file on disk",
+            ));
+        };
+        let fresh = Self::open_from_path(self.id, path, self.language.clone())?;
+        self.undo
+            .push_snapshot(self.content.clone(), self.cursor_char_index);
+        self.content = fresh.content;
+        self.encoding = fresh.encoding;
+        self.line_ending = fresh.line_ending;
+        self.disk_fingerprint = fresh.disk_fingerprint;
+        self.is_dirty = false;
+        self.externally_modified = false;
+        self.cursor_char_index = self.cursor_char_index.min(self.content.chars().count());
+        self.selection_char_range = None;
+        self.revision = self.revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Checks whether the backing file on disk changed since the document was last opened or saved.
+    pub fn check_external_modification(&mut self) -> bool {
+        let (Some(path), Some(saved_fp)) = (&self.path, self.disk_fingerprint) else {
+            return false;
+        };
+        if let Some(current_fp) = DiskFingerprint::read(path) {
+            if current_fp != saved_fp {
+                self.externally_modified = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records the current state in undo history and applies a programmatic content replacement.
+    pub fn apply_edit(&mut self, new_content: String, new_cursor: Option<usize>) {
+        if new_content == self.content {
+            return;
+        }
+        self.undo
+            .push_snapshot(self.content.clone(), self.cursor_char_index);
+        self.content = new_content;
+        if let Some(c) = new_cursor {
+            self.cursor_char_index = c.min(self.content.chars().count());
+        } else {
+            self.cursor_char_index = self.cursor_char_index.min(self.content.chars().count());
+        }
+        self.is_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Undoes the most recent edit, returning the restored caret position.
+    pub fn perform_undo(&mut self) -> Option<usize> {
+        let caret = self
+            .undo
+            .undo(&mut self.content, &mut self.cursor_char_index)?;
+        self.selection_char_range = None;
+        self.is_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        Some(caret)
+    }
+
+    /// Redoes the most recently undone edit, returning the restored caret position.
+    pub fn perform_redo(&mut self) -> Option<usize> {
+        let caret = self
+            .undo
+            .redo(&mut self.content, &mut self.cursor_char_index)?;
+        self.selection_char_range = None;
+        self.is_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+        Some(caret)
     }
 
     /// Whether this tab should be backed up to the session directory.
@@ -234,6 +476,235 @@ impl Document {
             selected_lines,
         }
     }
+}
+
+/// Indents either a single caret position (inserting `tab_width` spaces) or every line
+/// spanned by `(start_char, end_char)` when a selection is active.
+pub fn indent_text(
+    text: &str,
+    range: (usize, usize),
+    tab_width: usize,
+) -> (String, (usize, usize)) {
+    let indent = " ".repeat(tab_width.max(1));
+    let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
+
+    if start_char == end_char {
+        let b_pos = char_to_byte_index(text, start_char);
+        let mut out = String::with_capacity(text.len() + indent.len());
+        out.push_str(&text[..b_pos]);
+        out.push_str(&indent);
+        out.push_str(&text[b_pos..]);
+        let new_pos = start_char + indent.len();
+        return (out, (new_pos, new_pos));
+    }
+
+    let b_start = char_to_byte_index(text, start_char);
+    let b_end = char_to_byte_index(text, end_char);
+    let block_start = text[..b_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    // If selection ends exactly at start of a new line, don't indent that trailing untouched line.
+    let effective_end = if b_end > block_start && text.as_bytes().get(b_end - 1) == Some(&b'\n') {
+        b_end - 1
+    } else {
+        b_end
+    };
+    let block_end = text[effective_end..]
+        .find('\n')
+        .map(|i| effective_end + i)
+        .unwrap_or(text.len());
+
+    let block = &text[block_start..block_end];
+    let mut new_block = String::with_capacity(block.len() + 64);
+    let mut lines_indented = 0usize;
+    for (idx, line) in block.split('\n').enumerate() {
+        if idx > 0 {
+            new_block.push('\n');
+        }
+        new_block.push_str(&indent);
+        new_block.push_str(line);
+        lines_indented += 1;
+    }
+
+    let mut out = String::with_capacity(text.len() + lines_indented * indent.len());
+    out.push_str(&text[..block_start]);
+    out.push_str(&new_block);
+    out.push_str(&text[block_end..]);
+
+    let new_start = start_char + indent.len();
+    let new_end = end_char + lines_indented * indent.len();
+    (out, (new_start, new_end))
+}
+
+/// Unindents every line touched by `(start_char, end_char)` by up to `tab_width` spaces or one `\t`.
+pub fn unindent_text(
+    text: &str,
+    range: (usize, usize),
+    tab_width: usize,
+) -> (String, (usize, usize)) {
+    let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
+    let b_start = char_to_byte_index(text, start_char);
+    let b_end = char_to_byte_index(text, end_char);
+    let block_start = text[..b_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let effective_end = if b_end > block_start && text.as_bytes().get(b_end - 1) == Some(&b'\n') {
+        b_end - 1
+    } else {
+        b_end
+    };
+    let block_end = text[effective_end..]
+        .find('\n')
+        .map(|i| effective_end + i)
+        .unwrap_or(text.len());
+
+    let block = &text[block_start..block_end];
+    let mut new_block = String::with_capacity(block.len());
+    let mut first_line_removed = 0usize;
+    let mut total_removed = 0usize;
+
+    for (idx, line) in block.split('\n').enumerate() {
+        if idx > 0 {
+            new_block.push('\n');
+        }
+        let remove = if line.starts_with('\t') {
+            1
+        } else {
+            line.bytes()
+                .take(tab_width.max(1))
+                .take_while(|&b| b == b' ')
+                .count()
+        };
+        if idx == 0 {
+            first_line_removed = remove;
+        }
+        total_removed += remove;
+        new_block.push_str(&line[remove..]);
+    }
+
+    if total_removed == 0 {
+        return (text.to_owned(), (start_char, end_char));
+    }
+
+    let mut out = String::with_capacity(text.len().saturating_sub(total_removed));
+    out.push_str(&text[..block_start]);
+    out.push_str(&new_block);
+    out.push_str(&text[block_end..]);
+
+    let first_line_start_char = byte_to_char_index(text, block_start);
+    let new_start = start_char
+        .saturating_sub(first_line_removed)
+        .max(first_line_start_char);
+    let new_end = if start_char == end_char {
+        new_start
+    } else {
+        end_char.saturating_sub(total_removed).max(new_start)
+    };
+    (out, (new_start, new_end))
+}
+
+/// Inserts a newline at `range` preserving the current line's leading indentation,
+/// adding one extra indent level when the trimmed prefix ends with `{`, `[`, `(`, or `:`.
+pub fn auto_indent_newline(text: &str, range: (usize, usize), tab_width: usize) -> (String, usize) {
+    let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
+    let b_start = char_to_byte_index(text, start_char);
+    let b_end = char_to_byte_index(text, end_char);
+
+    let line_start = text[..b_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_prefix = &text[line_start..b_start];
+    let leading_ws: String = line_prefix
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .collect();
+
+    let extra_indent = if matches!(
+        line_prefix.trim_end().chars().last(),
+        Some('{' | '[' | '(' | ':')
+    ) {
+        " ".repeat(tab_width.max(1))
+    } else {
+        String::new()
+    };
+
+    let inserted = format!("\n{leading_ws}{extra_indent}");
+    let mut out = String::with_capacity(text.len() + inserted.len());
+    out.push_str(&text[..b_start]);
+    out.push_str(&inserted);
+    out.push_str(&text[b_end..]);
+
+    let new_caret = start_char + inserted.chars().count();
+    (out, new_caret)
+}
+
+/// Finds the byte offsets `(open_byte, close_byte)` of a matching bracket pair (`()`, `[]`, `{}`)
+/// adjacent to `cursor_char` (checking the character right before or right at the cursor).
+pub fn find_matching_bracket(text: &str, cursor_char: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let cursor_byte = char_to_byte_index(text, cursor_char);
+
+    // Prefer checking the bracket right before the cursor (just typed), then at the cursor.
+    let candidates = [cursor_byte.checked_sub(1), Some(cursor_byte)];
+    for pos in candidates.into_iter().flatten() {
+        let Some(&ch) = bytes.get(pos) else {
+            continue;
+        };
+        match ch {
+            b'(' | b'[' | b'{' => {
+                let target = match ch {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                if let Some(match_pos) = scan_bracket_forward(bytes, pos, ch, target) {
+                    return Some((pos, match_pos));
+                }
+            }
+            b')' | b']' | b'}' => {
+                let target = match ch {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if let Some(match_pos) = scan_bracket_backward(bytes, pos, target, ch) {
+                    return Some((match_pos, pos));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn scan_bracket_forward(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let limit = (start + MAX_BRACKET_SCAN_BYTES).min(bytes.len());
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate().take(limit).skip(start) {
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn scan_bracket_backward(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+    let min_idx = start.saturating_sub(MAX_BRACKET_SCAN_BYTES);
+    let mut depth = 0usize;
+    for idx in (min_idx..=start).rev() {
+        let b = bytes[idx];
+        if b == close {
+            depth += 1;
+        } else if b == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// Decodes raw file bytes into normalized LF text, returning detected encoding and line ending.
@@ -409,6 +880,7 @@ pub fn byte_to_char_index(text: &str, byte_idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn round_trip_encodings_and_line_endings() {
@@ -423,7 +895,6 @@ mod tests {
                 if *encoding != TextEncoding::Windows1252 {
                     assert_eq!(detected_enc, *encoding);
                 } else {
-                    // Windows-1252 contains non-UTF-8 byte 0xE9 for 'é', so it detects Windows1252.
                     assert_eq!(detected_enc, TextEncoding::Windows1252);
                 }
             }
@@ -460,5 +931,73 @@ mod tests {
         assert_eq!(stats.selected_chars, 12);
         assert_eq!(stats.selected_lines, 2);
         assert_eq!(stats.byte_length, doc.content.len() + 1);
+    }
+
+    #[test]
+    fn undo_and_redo_work_across_edits() {
+        let mut doc = Document::new_untitled(1, 1);
+        doc.content = "initial".to_owned();
+        doc.apply_edit("second".to_owned(), Some(6));
+        doc.apply_edit("third".to_owned(), Some(5));
+        assert!(doc.undo.can_undo());
+
+        assert_eq!(doc.perform_undo(), Some(6));
+        assert_eq!(doc.content, "second");
+        assert!(doc.undo.can_redo());
+
+        assert_eq!(doc.perform_undo(), Some(0));
+        assert_eq!(doc.content, "initial");
+
+        assert_eq!(doc.perform_redo(), Some(6));
+        assert_eq!(doc.content, "second");
+    }
+
+    #[test]
+    fn block_indent_unindent_and_auto_indent() {
+        let src = "line1\nline2\nline3";
+        let (indented, range) = indent_text(src, (0, 11), 4);
+        assert_eq!(indented, "    line1\n    line2\nline3");
+        let (unindented, _) = unindent_text(&indented, range, 4);
+        assert_eq!(unindented, src);
+
+        let fn_line = "    fn main() {";
+        let (after_enter, caret) = auto_indent_newline(fn_line, (fn_line.len(), fn_line.len()), 4);
+        assert_eq!(after_enter, "    fn main() {\n        ");
+        assert_eq!(caret, after_enter.len());
+    }
+
+    #[test]
+    fn bracket_matcher_handles_nested_and_unmatched() {
+        let code = "fn foo(a: [i32; 2]) { bar((1 + 2)); }";
+        // Outer `bar(...)`: `(` at 25, `)` at 33 (cursor at 34 right after closing `)`)
+        assert_eq!(find_matching_bracket(code, 34), Some((25, 33)));
+        // Inner `(1 + 2)`: `(` at 26 (cursor right after at 27), `)` at 32 (cursor right after at 33)
+        assert_eq!(find_matching_bracket(code, 27), Some((26, 32)));
+        assert_eq!(find_matching_bracket(code, 33), Some((26, 32)));
+        // Cursor at opening `{` at index 20
+        assert_eq!(find_matching_bracket(code, 20), Some((20, 36)));
+        // Unmatched bracket
+        assert_eq!(find_matching_bracket("((unclosed", 0), None);
+    }
+
+    #[test]
+    fn detects_external_file_modification_and_reloads() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        fs::write(&file, "v1").unwrap();
+
+        let mut doc = Document::open_from_path(1, file.clone(), "Plain Text".to_owned()).unwrap();
+        assert!(!doc.check_external_modification());
+
+        fs::write(&file, "v2_longer_content").unwrap();
+        assert!(doc.check_external_modification());
+        assert!(doc.externally_modified);
+
+        doc.reload_from_disk().unwrap();
+        assert_eq!(doc.content, "v2_longer_content");
+        assert!(!doc.externally_modified);
+        // Reload is undoable!
+        doc.perform_undo();
+        assert_eq!(doc.content, "v1");
     }
 }

@@ -5,12 +5,29 @@ use std::path::{Path, PathBuf};
 use directories::ProjectDirs;
 
 use crate::fs_util::{atomic_write_private, ensure_private_dir, read_regular_file_bounded};
-use crate::plugins::manifest::{PluginManifest, MAX_MANIFEST_BYTES, MAX_WASM_BYTES};
+use crate::plugins::manifest::{
+    PluginCapability, PluginLimits, PluginManifest, MAX_MANIFEST_BYTES, MAX_WASM_BYTES,
+};
+use crate::plugins::registry::{
+    ConfiguredRegistry, RegistryStore, SignedRegistryIndex, VerifiedRegistryBundle,
+};
 use crate::plugins::runtime::{execute_wasm_command, PluginInput, PluginOutput};
 use crate::plugins::security::{
     evaluate_trust, verify_plugin_package, LockedPluginEntry, PluginLockfile, TrustStatus,
     VerificationStatus,
 };
+
+/// Verified, immutable plugin execution payload safe to send to a background worker thread.
+#[derive(Debug, Clone)]
+pub struct PreparedPluginRun {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub command_title: String,
+    pub wasm_bytes: Vec<u8>,
+    pub export_name: String,
+    pub approved_caps: BTreeSet<PluginCapability>,
+    pub limits: PluginLimits,
+}
 
 /// A discovered plugin directory paired with its verification and lockfile trust state.
 #[derive(Debug, Clone)]
@@ -21,12 +38,15 @@ pub struct DiscoveredPlugin {
     pub trust: TrustStatus,
 }
 
-/// Manages discovery, verification, lockfile pinning, and sandboxed execution of plugins.
+/// Manages discovery, verification, lockfile pinning, signed registries, and sandboxed execution.
 #[derive(Debug)]
 pub struct PluginManager {
     plugins_dir: PathBuf,
     lockfile_path: PathBuf,
+    registries_path: PathBuf,
     pub lockfile: PluginLockfile,
+    pub registry_store: RegistryStore,
+    pub cached_registries: Vec<(String, SignedRegistryIndex)>,
     pub plugins: Vec<DiscoveredPlugin>,
     pub load_errors: Vec<String>,
     pub safe_mode: bool,
@@ -45,12 +65,17 @@ impl PluginManager {
     pub fn with_root(data_root: PathBuf, safe_mode: bool) -> Self {
         let plugins_dir = data_root.join("plugins");
         let lockfile_path = data_root.join("plugins.lock.json");
+        let registries_path = data_root.join("registries.lock.json");
         let (lockfile, lock_warning) = PluginLockfile::load_with_warning(&lockfile_path);
+        let registry_store = RegistryStore::load(&registries_path);
 
         let mut mgr = Self {
             plugins_dir,
             lockfile_path,
+            registries_path,
             lockfile,
+            registry_store,
+            cached_registries: Vec::new(),
             plugins: Vec::new(),
             load_errors: Vec::new(),
             safe_mode,
@@ -60,6 +85,53 @@ impl PluginManager {
             mgr.load_errors.insert(0, warn);
         }
         mgr
+    }
+
+    pub fn add_registry(&mut self, reg: ConfiguredRegistry) -> Result<(), String> {
+        if reg.name.trim().is_empty() || reg.index_source.trim().is_empty() {
+            return Err("Registry name and index URL/path are required".to_owned());
+        }
+        if reg.pinned_public_key.trim().len() != 64
+            || hex::decode(reg.pinned_public_key.trim()).is_err()
+        {
+            return Err("Pinned registry Ed25519 public key must be 64 hex characters".to_owned());
+        }
+        self.registry_store.registries.push(ConfiguredRegistry {
+            name: reg.name.trim().to_owned(),
+            index_source: reg.index_source.trim().to_owned(),
+            pinned_public_key: reg.pinned_public_key.trim().to_ascii_lowercase(),
+            last_sequence: 0,
+        });
+        self.registry_store
+            .save(&self.registries_path)
+            .map_err(|e| format!("Failed to save registries.lock.json: {e}"))
+    }
+
+    pub fn remove_registry(&mut self, idx: usize) {
+        if idx < self.registry_store.registries.len() {
+            let removed_src = self.registry_store.registries.remove(idx).index_source;
+            self.cached_registries
+                .retain(|(src, _)| src != &removed_src);
+            let _ = self.registry_store.save(&self.registries_path);
+        }
+    }
+
+    /// Updates anti-rollback sequence pin and caches a freshly verified registry index.
+    pub fn record_verified_registry(&mut self, index_source: String, index: SignedRegistryIndex) {
+        if let Some(cfg) = self
+            .registry_store
+            .registries
+            .iter_mut()
+            .find(|r| r.index_source == index_source)
+        {
+            if index.sequence > cfg.last_sequence {
+                cfg.last_sequence = index.sequence;
+                let _ = self.registry_store.save(&self.registries_path);
+            }
+        }
+        self.cached_registries
+            .retain(|(src, _)| src != &index_source);
+        self.cached_registries.push((index_source, index));
     }
 
     pub fn plugins_dir(&self) -> &Path {
@@ -309,14 +381,45 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Installs an already dual-key-verified registry bundle into `plugins_dir/<plugin_id>`.
+    /// Never auto-approves: the installed plugin enters `PendingApproval` (or upgrade diff state).
+    pub fn install_verified_bundle(
+        &mut self,
+        bundle: VerifiedRegistryBundle,
+    ) -> Result<String, String> {
+        ensure_private_dir(&self.plugins_dir)
+            .map_err(|e| format!("Could not create plugins dir: {e}"))?;
+        let dest_dir = self.plugins_dir.join(&bundle.manifest.id);
+        if dest_dir.parent() != Some(self.plugins_dir.as_path()) {
+            return Err("Invalid plugin destination path".to_owned());
+        }
+        if let Ok(meta) = fs::symlink_metadata(&dest_dir) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to install into symlinked plugin directory".to_owned());
+            }
+        }
+        ensure_private_dir(&dest_dir).map_err(|e| format!("Could not create plugin dir: {e}"))?;
+
+        atomic_write_private(
+            &dest_dir.join("plugin.toml"),
+            bundle.manifest_raw.as_bytes(),
+        )
+        .map_err(|e| format!("Failed to write plugin.toml: {e}"))?;
+        atomic_write_private(&dest_dir.join(&bundle.manifest.wasm), &bundle.wasm_bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", bundle.manifest.wasm))?;
+
+        let id = bundle.manifest.id;
+        self.reload();
+        Ok(id)
+    }
+
     /// Re-reads and re-verifies BOTH `plugin.toml` AND the `.wasm` binary from disk right before
-    /// execution (full TOCTOU protection) and executes the command inside a fresh `wasmi` sandbox.
-    pub fn run_command(
+    /// execution (full TOCTOU protection) and returns a `PreparedPluginRun` ready for a worker thread.
+    pub fn prepare_command(
         &mut self,
         plugin_id: &str,
         command_id: &str,
-        input: &PluginInput,
-    ) -> Result<PluginOutput, String> {
+    ) -> Result<PreparedPluginRun, String> {
         if self.safe_mode {
             return Err("Safe Mode is active: all plugins are disabled".to_owned());
         }
@@ -330,7 +433,6 @@ impl PluginManager {
             return Err(format!("Plugin `{plugin_id}` not found"));
         };
 
-        // Re-check plugin directory is not a symlink.
         let dir_meta = fs::symlink_metadata(&plugin.dir)
             .map_err(|e| format!("Failed to inspect plugin dir: {e}"))?;
         if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -338,7 +440,6 @@ impl PluginManager {
             return Err(format!("Blocked symlinked plugin directory `{plugin_id}`"));
         }
 
-        // Re-read & re-validate plugin.toml from disk to prevent post-load manifest swaps.
         let manifest_path = plugin.dir.join("plugin.toml");
         let manifest_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)
             .map_err(|e| format!("Failed to read plugin.toml: {e}"))?;
@@ -353,7 +454,6 @@ impl PluginManager {
             ));
         }
 
-        // Re-read & re-verify WASM binary from disk.
         let wasm_path = plugin.dir.join(&fresh_manifest.wasm);
         let wasm_bytes = read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES)
             .map_err(|e| format!("Failed to read plugin WASM: {e}"))?;
@@ -379,11 +479,30 @@ impl PluginManager {
             .map(|e| e.approved_capabilities.clone())
             .unwrap_or_default();
 
+        Ok(PreparedPluginRun {
+            plugin_id: fresh_manifest.id,
+            plugin_name: fresh_manifest.name,
+            command_title: command.title.clone(),
+            wasm_bytes,
+            export_name: command.export.clone(),
+            approved_caps,
+            limits: fresh_manifest.limits,
+        })
+    }
+
+    /// Synchronously prepares (with full TOCTOU verification) and executes a plugin command.
+    pub fn run_command(
+        &mut self,
+        plugin_id: &str,
+        command_id: &str,
+        input: &PluginInput,
+    ) -> Result<PluginOutput, String> {
+        let prepared = self.prepare_command(plugin_id, command_id)?;
         execute_wasm_command(
-            &wasm_bytes,
-            &command.export,
-            &approved_caps,
-            &fresh_manifest.limits,
+            &prepared.wasm_bytes,
+            &prepared.export_name,
+            &prepared.approved_caps,
+            &prepared.limits,
             input,
         )
         .map_err(|e| e.to_string())
@@ -462,6 +581,7 @@ export = "cmd_test"
         let input = PluginInput {
             document_text: "before".to_owned(),
             selection_text: None,
+            ..Default::default()
         };
         assert!(mgr.run_command(&id, "run", &input).is_err());
 

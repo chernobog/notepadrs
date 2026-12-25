@@ -1,3 +1,5 @@
+pub mod command_palette;
+pub mod diagnostics;
 pub mod editor;
 pub mod find_bar;
 pub mod markdown_preview;
@@ -11,13 +13,23 @@ pub mod tab_bar;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
 
-use crate::document::{char_to_byte_index, line_to_char_index, Document, LineEnding, TextEncoding};
+use crate::document::{
+    char_index_to_line_col, char_to_byte_index, line_to_char_index, DiskFingerprint, Document,
+    LineEnding, TextEncoding,
+};
 use crate::plugins::manager::PluginManager;
-use crate::plugins::runtime::{OutputTarget, PluginInput};
+use crate::plugins::registry::{
+    fetch_and_verify_registry_plugin, fetch_verified_registry_index, now_unix_secs,
+    RegistryPluginEntry, SignedRegistryIndex, VerifiedRegistryBundle,
+};
+use crate::plugins::runtime::{
+    execute_wasm_command, DocumentMetadata, OutputTarget, PluginInput, PluginOutput,
+};
 use crate::search::{
     find_all, next_match_index, replace_all, replace_match, search_in_files, search_open_tabs,
     FileSearchHit, FindInFilesOptions, SearchTarget,
@@ -25,13 +37,17 @@ use crate::search::{
 use crate::session::{AppSettings, SessionStore};
 use crate::syntax::SyntaxHighlighter;
 
+use command_palette::{show_command_palette, CommandPaletteState};
+use diagnostics::{show_diagnostics_panel, DiagnosticsAction, DiagnosticsPanelState};
 use editor::show_editor;
 use find_bar::{show_find_bar, FindAction, FindPanelState};
 use markdown_preview::{
     show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
 };
 use menu_bar::{show_menu_bar, MenuAction};
-use plugin_manager::{show_plugin_manager, PluginManagerAction};
+use plugin_manager::{
+    show_plugin_manager, PluginManagerAction, PluginManagerTab, PluginManagerUiState,
+};
 use quick_switcher::{show_quick_switcher, QuickSwitchAction, QuickSwitcherState};
 use search_results::{
     show_search_results_panel, MultiSearchScope, SearchResultsAction, SearchResultsState,
@@ -45,6 +61,20 @@ const MAX_FONT_SIZE: f32 = 36.0;
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(1200);
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
+const DISK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Results delivered from non-blocking worker threads (WASM plugin runs & registry fetches).
+enum BgTaskResult {
+    PluginFinished {
+        doc_id: u64,
+        expected_revision: u64,
+        selection_range: Option<(usize, usize)>,
+        plugin_name: String,
+        result: Result<PluginOutput, String>,
+    },
+    RegistriesRefreshed(Vec<(String, Result<SignedRegistryIndex, String>)>),
+    RegistryPluginDownloaded(Result<VerifiedRegistryBundle, String>),
+}
 
 /// Which editor pane currently owns focus when Split View is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +97,16 @@ pub struct NotepadRsApp {
     pub search_results: SearchResultsState,
     pub sidebar: SidebarState,
     pub quick_switcher: QuickSwitcherState,
+    pub command_palette: CommandPaletteState,
+    pub diagnostics: DiagnosticsPanelState,
     pub tab_drag: TabDragState,
     pub plugin_manager: PluginManager,
-    pub plugin_manager_open: bool,
+    pub plugin_manager_ui: PluginManagerUiState,
 
+    bg_tx: mpsc::Sender<BgTaskResult>,
+    bg_rx: mpsc::Receiver<BgTaskResult>,
+    plugin_running: bool,
+    last_disk_check: Instant,
     session_dirty: bool,
     last_change_at: Option<Instant>,
     pending_left_cursor: Option<(usize, usize)>,
@@ -102,6 +138,7 @@ impl NotepadRsApp {
         plugin_manager: PluginManager,
     ) -> Self {
         let highlighter = SyntaxHighlighter::new();
+        let (bg_tx, bg_rx) = mpsc::channel();
 
         let (documents, active_tab, next_tab_id, next_untitled_number, settings) =
             if let Some(restored) = session_store.load() {
@@ -148,9 +185,15 @@ impl NotepadRsApp {
             search_results: SearchResultsState::default(),
             sidebar,
             quick_switcher: QuickSwitcherState::default(),
+            command_palette: CommandPaletteState::default(),
+            diagnostics: DiagnosticsPanelState::default(),
             tab_drag: TabDragState::default(),
             plugin_manager,
-            plugin_manager_open: false,
+            plugin_manager_ui: PluginManagerUiState::default(),
+            bg_tx,
+            bg_rx,
+            plugin_running: false,
+            last_disk_check: Instant::now(),
             session_dirty: false,
             last_change_at: None,
             pending_left_cursor: None,
@@ -175,54 +218,265 @@ impl NotepadRsApp {
         app
     }
 
-    /// Executes a command exported by a verified, approved WASM plugin inside the sandbox.
-    pub fn run_plugin_command(&mut self, plugin_id: &str, command_id: &str) {
-        let focused = self.focused_doc_idx();
-        let selection_range = self.documents[focused].selection_char_range;
-        let selection_text = self.selected_text_in_active_doc();
+    fn build_plugin_input_for(&self, doc_idx: usize) -> (PluginInput, Option<(usize, usize)>) {
+        let doc = &self.documents[doc_idx];
+        let selection_range = doc.selection_char_range;
+        let selection_text = selection_range.and_then(|(start, end)| {
+            if end <= start {
+                return None;
+            }
+            let b_start = char_to_byte_index(&doc.content, start);
+            let b_end = char_to_byte_index(&doc.content, end);
+            Some(doc.content[b_start..b_end].to_owned())
+        });
+        let (line, col) = char_index_to_line_col(&doc.content, doc.cursor_char_index);
         let input = PluginInput {
-            document_text: self.documents[focused].content.clone(),
+            document_text: doc.content.clone(),
             selection_text,
+            metadata: DocumentMetadata {
+                filename: doc.title.clone(),
+                language: doc.language.clone(),
+                cursor_line: line as u32,
+                cursor_col: col as u32,
+            },
         };
+        (input, selection_range)
+    }
 
-        match self
-            .plugin_manager
-            .run_command(plugin_id, command_id, &input)
-        {
+    fn apply_plugin_output(
+        &mut self,
+        doc_id: u64,
+        expected_revision: Option<u64>,
+        selection_range: Option<(usize, usize)>,
+        plugin_name: &str,
+        result: Result<PluginOutput, String>,
+    ) {
+        match result {
             Ok(out) => {
+                if !out.diagnostics.is_empty() {
+                    self.diagnostics.source_plugin = plugin_name.to_owned();
+                    self.diagnostics.items = out.diagnostics;
+                    self.diagnostics.open = true;
+                }
+
                 if let Some((target, new_text)) = out.replacement {
-                    let doc = &mut self.documents[focused];
-                    match target {
-                        OutputTarget::ReplaceSelection => {
-                            if let Some((start_char, end_char)) = selection_range {
-                                let b_start = char_to_byte_index(&doc.content, start_char);
-                                let b_end = char_to_byte_index(&doc.content, end_char);
-                                doc.content.replace_range(b_start..b_end, &new_text);
-                                let new_end = start_char + new_text.chars().count();
-                                self.set_pending_cursor_for_focused_pane((start_char, new_end));
-                            } else {
-                                doc.content = new_text;
+                    if let Some(doc_idx) = self.documents.iter().position(|d| d.id == doc_id) {
+                        if let Some(exp_rev) = expected_revision {
+                            if self.documents[doc_idx].revision != exp_rev {
+                                self.set_notice(format!(
+                                    "Discarded `{plugin_name}` edit because the buffer changed while running"
+                                ));
+                                return;
                             }
                         }
-                        OutputTarget::ReplaceDocument => {
-                            doc.content = new_text;
+
+                        let updated = match target {
+                            OutputTarget::ReplaceSelection => {
+                                if let Some((start_char, end_char)) = selection_range {
+                                    let mut text = self.documents[doc_idx].content.clone();
+                                    let b_start = char_to_byte_index(&text, start_char);
+                                    let b_end = char_to_byte_index(&text, end_char);
+                                    text.replace_range(b_start..b_end, &new_text);
+                                    let new_end = start_char + new_text.chars().count();
+                                    self.set_pending_cursor_for_focused_pane((start_char, new_end));
+                                    text
+                                } else {
+                                    new_text
+                                }
+                            }
+                            OutputTarget::ReplaceDocument => new_text,
+                        };
+                        self.documents[doc_idx].apply_edit(updated, None);
+                        self.mark_session_dirty();
+                        if self.find_state.open {
+                            self.refresh_search();
                         }
                     }
-                    self.documents[focused].is_dirty = true;
-                    self.mark_session_dirty();
-                    if self.find_state.open {
-                        self.refresh_search();
-                    }
                 }
+
                 if let Some(msg) = out.notice {
                     self.set_notice(msg);
                 } else {
-                    self.set_notice(format!("Plugin `{plugin_id}` finished"));
+                    self.set_notice(format!("Plugin `{plugin_name}` finished"));
                 }
             }
             Err(err) => {
                 self.set_notice(format!("Plugin error: {err}"));
             }
+        }
+    }
+
+    /// Synchronously executes a verified WASM plugin command (used in tests and direct calls).
+    pub fn run_plugin_command(&mut self, plugin_id: &str, command_id: &str) {
+        let focused = self.focused_doc_idx();
+        let doc_id = self.documents[focused].id;
+        let (input, selection_range) = self.build_plugin_input_for(focused);
+        let res = self
+            .plugin_manager
+            .run_command(plugin_id, command_id, &input);
+        self.apply_plugin_output(doc_id, None, selection_range, plugin_id, res);
+    }
+
+    /// Runs a verified WASM plugin command on a background worker thread so the UI never stutters.
+    pub fn run_plugin_command_async(
+        &mut self,
+        plugin_id: &str,
+        command_id: &str,
+        ctx: &egui::Context,
+    ) {
+        if self.plugin_running {
+            self.set_notice("A plugin command is already running...");
+            return;
+        }
+        let prepared = match self.plugin_manager.prepare_command(plugin_id, command_id) {
+            Ok(p) => p,
+            Err(err) => {
+                self.set_notice(format!("Plugin blocked: {err}"));
+                return;
+            }
+        };
+
+        let focused = self.focused_doc_idx();
+        let doc_id = self.documents[focused].id;
+        let expected_revision = self.documents[focused].revision;
+        let (input, selection_range) = self.build_plugin_input_for(focused);
+
+        self.plugin_running = true;
+        self.set_notice(format!(
+            "Running {}: {}...",
+            prepared.plugin_name, prepared.command_title
+        ));
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = execute_wasm_command(
+                &prepared.wasm_bytes,
+                &prepared.export_name,
+                &prepared.approved_caps,
+                &prepared.limits,
+                &input,
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(BgTaskResult::PluginFinished {
+                doc_id,
+                expected_revision,
+                selection_range,
+                plugin_name: prepared.plugin_name,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn spawn_refresh_registries(&mut self, ctx: &egui::Context) {
+        let regs = self.plugin_manager.registry_store.registries.clone();
+        if regs.is_empty() {
+            return;
+        }
+        self.plugin_manager_ui.busy_status = Some("Refreshing signed catalogs...".to_owned());
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let now = now_unix_secs();
+            let results: Vec<(String, Result<SignedRegistryIndex, String>)> = regs
+                .iter()
+                .map(|r| {
+                    (
+                        r.index_source.clone(),
+                        fetch_verified_registry_index(r, now),
+                    )
+                })
+                .collect();
+            let _ = tx.send(BgTaskResult::RegistriesRefreshed(results));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn spawn_install_from_registry(
+        &mut self,
+        registry_source: String,
+        entry: RegistryPluginEntry,
+        ctx: &egui::Context,
+    ) {
+        self.plugin_manager_ui.busy_status =
+            Some(format!("Downloading & verifying `{}`...", entry.id));
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_and_verify_registry_plugin(&registry_source, &entry);
+            let _ = tx.send(BgTaskResult::RegistryPluginDownloaded(res));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    fn poll_background_tasks(&mut self) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgTaskResult::PluginFinished {
+                    doc_id,
+                    expected_revision,
+                    selection_range,
+                    plugin_name,
+                    result,
+                } => {
+                    self.plugin_running = false;
+                    self.apply_plugin_output(
+                        doc_id,
+                        Some(expected_revision),
+                        selection_range,
+                        &plugin_name,
+                        result,
+                    );
+                }
+                BgTaskResult::RegistriesRefreshed(results) => {
+                    self.plugin_manager_ui.busy_status = None;
+                    let mut ok_count = 0usize;
+                    let mut errors = Vec::new();
+                    for (src, res) in results {
+                        match res {
+                            Ok(index) => {
+                                self.plugin_manager.record_verified_registry(src, index);
+                                ok_count += 1;
+                            }
+                            Err(e) => errors.push(e),
+                        }
+                    }
+                    if errors.is_empty() {
+                        self.set_notice(format!("Verified {ok_count} signed registry catalog(s)"));
+                    } else {
+                        self.set_notice(format!(
+                            "Refreshed {ok_count} catalog(s); error: {}",
+                            errors[0]
+                        ));
+                    }
+                }
+                BgTaskResult::RegistryPluginDownloaded(res) => {
+                    self.plugin_manager_ui.busy_status = None;
+                    match res.and_then(|b| self.plugin_manager.install_verified_bundle(b)) {
+                        Ok(id) => {
+                            self.plugin_manager_ui.tab = PluginManagerTab::Installed;
+                            self.set_notice(format!(
+                                "Downloaded & verified `{id}` — review capabilities & click Approve"
+                            ));
+                        }
+                        Err(err) => {
+                            self.set_notice(format!("Registry install blocked: {err}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_poll_external_disk_changes(&mut self) {
+        if self.last_disk_check.elapsed() < DISK_POLL_INTERVAL {
+            return;
+        }
+        self.last_disk_check = Instant::now();
+        let idx = self.focused_doc_idx();
+        if !self.documents[idx].externally_modified {
+            self.documents[idx].check_external_modification();
         }
     }
 
@@ -789,10 +1043,7 @@ impl NotepadRsApp {
         let focused = self.focused_doc_idx();
         match replace_match(&self.documents[focused].content, &m, &opts) {
             Ok((updated, caret)) => {
-                let doc = &mut self.documents[focused];
-                doc.content = updated;
-                doc.is_dirty = true;
-                doc.cursor_char_index = caret;
+                self.documents[focused].apply_edit(updated, Some(caret));
                 self.set_pending_cursor_for_focused_pane((caret, caret));
                 self.mark_session_dirty();
                 self.refresh_search();
@@ -809,9 +1060,7 @@ impl NotepadRsApp {
         match replace_all(&self.documents[focused].content, &opts) {
             Ok((updated, count)) => {
                 if count > 0 {
-                    let doc = &mut self.documents[focused];
-                    doc.content = updated;
-                    doc.is_dirty = true;
+                    self.documents[focused].apply_edit(updated, None);
                     self.mark_session_dirty();
                     self.refresh_search();
                 }
@@ -821,17 +1070,54 @@ impl NotepadRsApp {
         }
     }
 
+    fn undo_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        if let Some(caret) = self.documents[focused].perform_undo() {
+            self.set_pending_cursor_for_focused_pane((caret, caret));
+            self.mark_session_dirty();
+            self.refresh_search();
+        }
+    }
+
+    fn redo_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        if let Some(caret) = self.documents[focused].perform_redo() {
+            self.set_pending_cursor_for_focused_pane((caret, caret));
+            self.mark_session_dirty();
+            self.refresh_search();
+        }
+    }
+
+    fn reload_active_from_disk(&mut self) {
+        let focused = self.focused_doc_idx();
+        match self.documents[focused].reload_from_disk() {
+            Ok(()) => {
+                let title = self.documents[focused].title.clone();
+                self.set_notice(format!("Reloaded {title} from disk"));
+                self.mark_session_dirty();
+                self.refresh_search();
+            }
+            Err(err) => self.set_notice(format!("Reload failed: {err}")),
+        }
+    }
+
+    fn open_command_palette(&mut self) {
+        self.command_palette.open = true;
+        self.command_palette.query.clear();
+        self.command_palette.selected_idx = 0;
+        self.command_palette.request_focus = true;
+    }
+
     fn trim_trailing_whitespace(&mut self) {
-        let doc = self.active_doc_mut();
-        let trimmed: String = doc
+        let focused = self.focused_doc_idx();
+        let trimmed: String = self.documents[focused]
             .content
             .split('\n')
             .map(|line| line.trim_end_matches([' ', '\t']))
             .collect::<Vec<_>>()
             .join("\n");
-        if trimmed != doc.content {
-            doc.content = trimmed;
-            doc.is_dirty = true;
+        if trimmed != self.documents[focused].content {
+            self.documents[focused].apply_edit(trimmed, None);
             self.mark_session_dirty();
             self.refresh_search();
             self.set_notice("Trimmed trailing whitespace");
@@ -839,21 +1125,20 @@ impl NotepadRsApp {
     }
 
     fn duplicate_current_line(&mut self) {
-        let doc = self.active_doc_mut();
-        let byte_pos = char_to_byte_index(&doc.content, doc.cursor_char_index);
-        let line_start = doc.content[..byte_pos]
-            .rfind('\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let line_end = doc.content[byte_pos..]
+        let focused = self.focused_doc_idx();
+        let mut updated = self.documents[focused].content.clone();
+        let cursor = self.documents[focused].cursor_char_index;
+        let byte_pos = char_to_byte_index(&updated, cursor);
+        let line_start = updated[..byte_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = updated[byte_pos..]
             .find('\n')
             .map(|i| byte_pos + i)
-            .unwrap_or(doc.content.len());
-        let line_text = doc.content[line_start..line_end].to_owned();
+            .unwrap_or(updated.len());
+        let line_text = updated[line_start..line_end].to_owned();
         let insert_str = format!("\n{line_text}");
-        doc.content.insert_str(line_end, &insert_str);
-        doc.is_dirty = true;
-        let new_caret = doc.cursor_char_index + line_text.chars().count() + 1;
+        updated.insert_str(line_end, &insert_str);
+        let new_caret = cursor + line_text.chars().count() + 1;
+        self.documents[focused].apply_edit(updated, Some(new_caret));
         self.set_pending_cursor_for_focused_pane((new_caret, new_caret));
         self.mark_session_dirty();
         self.refresh_search();
@@ -923,8 +1208,15 @@ impl NotepadRsApp {
             if i.consume_key(cmd, Key::H) {
                 actions.push(MenuAction::OpenReplace);
             }
-            if i.consume_key(cmd, Key::P) {
+            if i.consume_key(cmd_shift, Key::P) {
+                actions.push(MenuAction::OpenCommandPalette);
+            } else if i.consume_key(cmd, Key::P) {
                 actions.push(MenuAction::OpenQuickSwitcher);
+            }
+            if i.consume_key(cmd_shift, Key::Z) || i.consume_key(cmd, Key::Y) {
+                actions.push(MenuAction::Redo);
+            } else if i.consume_key(cmd, Key::Z) {
+                actions.push(MenuAction::Undo);
             }
             if i.consume_key(cmd, Key::B) {
                 actions.push(MenuAction::ToggleSidebar);
@@ -984,10 +1276,12 @@ impl NotepadRsApp {
         }
 
         if escape_pressed {
-            if self.quick_switcher.open {
+            if self.command_palette.open {
+                self.command_palette.open = false;
+            } else if self.quick_switcher.open {
                 self.quick_switcher.open = false;
-            } else if self.plugin_manager_open {
-                self.plugin_manager_open = false;
+            } else if self.plugin_manager_ui.open {
+                self.plugin_manager_ui.open = false;
             } else if self.goto_line_open {
                 self.goto_line_open = false;
             } else if self.close_confirm_tab.is_some() {
@@ -996,6 +1290,8 @@ impl NotepadRsApp {
                 self.find_state.open = false;
             } else if self.search_results.open {
                 self.search_results.open = false;
+            } else if self.diagnostics.open {
+                self.diagnostics.open = false;
             }
         }
     }
@@ -1031,6 +1327,7 @@ impl NotepadRsApp {
                 self.save_tab_as(idx);
             }
             MenuAction::SaveAll => self.save_all(),
+            MenuAction::ReloadFromDisk => self.reload_active_from_disk(),
             MenuAction::CloseActiveTab => {
                 let idx = self.focused_doc_idx();
                 self.request_close_tab(idx);
@@ -1040,6 +1337,8 @@ impl NotepadRsApp {
                 self.save_session_now();
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            MenuAction::Undo => self.undo_active(),
+            MenuAction::Redo => self.redo_active(),
             MenuAction::TrimTrailingWhitespace => self.trim_trailing_whitespace(),
             MenuAction::DuplicateCurrentLine => self.duplicate_current_line(),
             MenuAction::OpenFind => self.open_find_panel(false),
@@ -1049,6 +1348,7 @@ impl NotepadRsApp {
             MenuAction::FindInOpenTabs => self.open_multi_search_panel(MultiSearchScope::OpenTabs),
             MenuAction::FindInFiles => self.open_multi_search_panel(MultiSearchScope::Directory),
             MenuAction::OpenQuickSwitcher => self.open_quick_switcher(),
+            MenuAction::OpenCommandPalette => self.open_command_palette(),
             MenuAction::OpenGotoLine => {
                 self.goto_line_open = true;
                 self.goto_line_input.clear();
@@ -1057,6 +1357,9 @@ impl NotepadRsApp {
             MenuAction::ToggleSidebar => self.toggle_sidebar(),
             MenuAction::ToggleSplitView => self.toggle_split_view(),
             MenuAction::ToggleMarkdownPreview => self.toggle_markdown_preview(),
+            MenuAction::ToggleDiagnostics => {
+                self.diagnostics.open = !self.diagnostics.open;
+            }
             MenuAction::ToggleWordWrap => {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 self.mark_session_dirty();
@@ -1080,7 +1383,7 @@ impl NotepadRsApp {
             MenuAction::SetLanguage(lang) => self.set_language(lang),
             MenuAction::OpenPluginManager => {
                 self.plugin_manager.reload();
-                self.plugin_manager_open = true;
+                self.plugin_manager_ui.open = true;
             }
             MenuAction::ReloadPlugins => {
                 self.plugin_manager.reload();
@@ -1090,7 +1393,7 @@ impl NotepadRsApp {
             MenuAction::RunPluginCommand {
                 plugin_id,
                 command_id,
-            } => self.run_plugin_command(&plugin_id, &command_id),
+            } => self.run_plugin_command_async(&plugin_id, &command_id, ctx),
         }
     }
 
@@ -1211,6 +1514,8 @@ impl eframe::App for NotepadRsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        self.poll_background_tasks();
+        self.maybe_poll_external_disk_changes();
         self.sync_theme_and_title(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -1262,6 +1567,50 @@ impl eframe::App for NotepadRsApp {
                     ctx.copy_text(p);
                     self.set_notice("Copied full path to clipboard");
                 }
+            }
+        }
+
+        // 2b. External File Modification Banner
+        if self.active_doc().externally_modified {
+            let doc_title = self.active_doc().title.clone();
+            let mut reload_clicked = false;
+            let mut keep_clicked = false;
+            let banner_bg = if self.settings.dark_mode {
+                Color32::from_rgb(66, 52, 22)
+            } else {
+                Color32::from_rgb(255, 244, 214)
+            };
+            egui::Panel::top("notepadrs_external_change_banner")
+                .frame(egui::Frame::new().fill(banner_bg).inner_margin(6.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ \"{doc_title}\" was modified on disk outside NotepadRS."
+                            ))
+                            .strong()
+                            .size(12.0),
+                        );
+                        if ui.small_button("Reload from Disk").clicked() {
+                            reload_clicked = true;
+                        }
+                        if ui.small_button("Keep Mine").clicked() {
+                            keep_clicked = true;
+                        }
+                    });
+                });
+            if reload_clicked {
+                self.reload_active_from_disk();
+            } else if keep_clicked {
+                let focused = self.focused_doc_idx();
+                let current_fp = self.documents[focused]
+                    .path
+                    .as_deref()
+                    .and_then(DiskFingerprint::read);
+                self.documents[focused].disk_fingerprint = current_fp;
+                self.documents[focused].externally_modified = false;
+                self.documents[focused].is_dirty = true;
+                self.mark_session_dirty();
             }
         }
 
@@ -1318,6 +1667,38 @@ impl eframe::App for NotepadRsApp {
                 StatusAction::ResetZoom => {
                     self.settings.font_size = DEFAULT_FONT_SIZE;
                     self.mark_session_dirty();
+                }
+            }
+        }
+
+        // 4b. Bottom Diagnostics / Plugin Output Panel
+        if self.diagnostics.open {
+            let dark_mode = self.settings.dark_mode;
+            let diag_action = egui::Panel::bottom("notepadrs_diagnostics_panel")
+                .resizable(true)
+                .default_size(170.0)
+                .min_size(90.0)
+                .show(ui, |ui| {
+                    show_diagnostics_panel(&self.diagnostics, dark_mode, ui)
+                })
+                .inner;
+            if let Some(action) = diag_action {
+                match action {
+                    DiagnosticsAction::JumpTo { line, col } => {
+                        let char_idx = line_col_to_char_index(
+                            &self.active_doc().content,
+                            line as usize,
+                            col as usize,
+                        );
+                        self.set_pending_cursor_for_focused_pane((char_idx, char_idx));
+                    }
+                    DiagnosticsAction::Clear => {
+                        self.diagnostics.items.clear();
+                        self.diagnostics.source_plugin.clear();
+                    }
+                    DiagnosticsAction::Close => {
+                        self.diagnostics.open = false;
+                    }
                 }
             }
         }
@@ -1442,8 +1823,7 @@ impl eframe::App for NotepadRsApp {
                 if let Some(updated) =
                     toggle_markdown_task_checkbox(&self.documents[focused_idx].content, task_idx)
                 {
-                    self.documents[focused_idx].content = updated;
-                    self.documents[focused_idx].is_dirty = true;
+                    self.documents[focused_idx].apply_edit(updated, None);
                     self.mark_session_dirty();
                     if self.find_state.open {
                         self.refresh_search();
@@ -1620,6 +2000,14 @@ impl eframe::App for NotepadRsApp {
         }
 
         // 10. Floating Dialogs / Palettes
+        if let Some(cp_action) = show_command_palette(
+            &mut self.command_palette,
+            &self.plugin_manager,
+            self.settings.dark_mode,
+            &ctx,
+        ) {
+            self.execute_menu_action(cp_action, &ctx);
+        }
         if let Some(qs_action) = show_quick_switcher(
             &mut self.quick_switcher,
             &self.documents,
@@ -1641,7 +2029,7 @@ impl eframe::App for NotepadRsApp {
             }
         }
         if let Some(pm_action) = show_plugin_manager(
-            &mut self.plugin_manager_open,
+            &mut self.plugin_manager_ui,
             &self.plugin_manager,
             self.settings.dark_mode,
             &ctx,
@@ -1678,15 +2066,39 @@ impl eframe::App for NotepadRsApp {
                 PluginManagerAction::RunCommand {
                     plugin_id,
                     command_id,
-                } => self.run_plugin_command(&plugin_id, &command_id),
+                } => self.run_plugin_command_async(&plugin_id, &command_id, &ctx),
+                PluginManagerAction::AddRegistry(reg) => {
+                    let name = reg.name.clone();
+                    match self.plugin_manager.add_registry(reg) {
+                        Ok(()) => self.set_notice(format!("Added signed registry \"{name}\"")),
+                        Err(err) => self.set_notice(format!("Registry rejected: {err}")),
+                    }
+                }
+                PluginManagerAction::RemoveRegistry(idx) => {
+                    self.plugin_manager.remove_registry(idx);
+                    self.set_notice("Removed signed registry");
+                }
+                PluginManagerAction::RefreshRegistries => {
+                    self.spawn_refresh_registries(&ctx);
+                }
+                PluginManagerAction::InstallFromRegistry {
+                    registry_source,
+                    entry,
+                } => {
+                    self.spawn_install_from_registry(registry_source, *entry, &ctx);
+                }
             }
         }
         self.show_goto_line_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
 
-        // Request a gentle wake-up if a debounced session save is pending.
-        if self.session_dirty {
+        // Request gentle wake-ups for pending autosaves, running background workers, or disk checks.
+        if self.plugin_running || self.plugin_manager_ui.busy_status.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.session_dirty {
             ctx.request_repaint_after(SESSION_DEBOUNCE);
+        } else if self.documents.iter().any(|d| d.path.is_some()) {
+            ctx.request_repaint_after(DISK_POLL_INTERVAL);
         }
     }
 
@@ -1694,6 +2106,20 @@ impl eframe::App for NotepadRsApp {
         // Notepad++-style guarantee: never lose open scratchpads or unsaved edits on exit.
         self.save_session_now();
     }
+}
+
+/// Converts a 1-based `(line, col)` coordinate (as emitted by plugin diagnostics) to a
+/// character offset in `text`, clamped safely to the line/document bounds.
+fn line_col_to_char_index(text: &str, line: usize, col: usize) -> usize {
+    let line_start = line_to_char_index(text, line.max(1));
+    let byte_start = char_to_byte_index(text, line_start);
+    let rest = &text[byte_start..];
+    let line_len_chars = rest
+        .find('\n')
+        .map(|b| rest[..b].chars().count())
+        .unwrap_or_else(|| rest.chars().count());
+    let offset = col.saturating_sub(1).min(line_len_chars);
+    line_start + offset
 }
 
 fn read_first_line_hint(path: &std::path::Path) -> String {

@@ -1,7 +1,25 @@
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use crate::plugins::manager::{DiscoveredPlugin, PluginManager};
+use crate::plugins::registry::{ConfiguredRegistry, RegistryPluginEntry};
 use crate::plugins::security::{TrustStatus, VerificationStatus};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginManagerTab {
+    #[default]
+    Installed,
+    Catalog,
+}
+
+#[derive(Debug, Default)]
+pub struct PluginManagerUiState {
+    pub open: bool,
+    pub tab: PluginManagerTab,
+    pub new_reg_name: String,
+    pub new_reg_url: String,
+    pub new_reg_pubkey: String,
+    pub busy_status: Option<String>,
+}
 
 /// Actions emitted by the Plugin Manager dialog.
 #[derive(Debug, Clone)]
@@ -19,20 +37,27 @@ pub enum PluginManagerAction {
         plugin_id: String,
         command_id: String,
     },
+    AddRegistry(ConfiguredRegistry),
+    RemoveRegistry(usize),
+    RefreshRegistries,
+    InstallFromRegistry {
+        registry_source: String,
+        entry: Box<RegistryPluginEntry>,
+    },
 }
 
 pub fn show_plugin_manager(
-    open: &mut bool,
+    ui_state: &mut PluginManagerUiState,
     manager: &PluginManager,
     dark_mode: bool,
     ctx: &egui::Context,
 ) -> Option<PluginManagerAction> {
-    if !*open {
+    if !ui_state.open {
         return None;
     }
 
     let mut action = None;
-    let mut keep_open = *open;
+    let mut keep_open = ui_state.open;
 
     let card_bg = if dark_mode {
         Color32::from_rgb(32, 36, 45)
@@ -48,8 +73,8 @@ pub fn show_plugin_manager(
     egui::Window::new("Plugin Manager (Sandboxed WASM)")
         .collapsible(false)
         .resizable(true)
-        .default_width(640.0)
-        .default_height(480.0)
+        .default_width(680.0)
+        .default_height(520.0)
         .open(&mut keep_open)
         .show(ctx, |ui| {
             if manager.safe_mode {
@@ -70,75 +95,333 @@ pub fn show_plugin_manager(
                 ui.add_space(6.0);
             }
 
-            // Header controls
+            // Tab switcher: Installed | Signed Registries & Catalog
             ui.horizontal(|ui| {
-                if ui.button("Install Plugin Folder...").clicked() {
-                    action = Some(PluginManagerAction::InstallFolderDialog);
-                }
-                if ui.button("↻ Reload & Verify").clicked() {
-                    action = Some(PluginManagerAction::Reload);
-                }
-                ui.separator();
-                let mut dev_mode = manager.developer_mode();
-                if ui
-                    .checkbox(&mut dev_mode, "Developer Mode (allow unsigned local WASM)")
-                    .on_hover_text(
-                        "Off by default. Enable only when testing your own locally built unsigned .wasm plugins. Signed hash/signature tampering is always blocked.",
-                    )
-                    .changed()
-                {
-                    action = Some(PluginManagerAction::SetDeveloperMode(dev_mode));
+                ui.selectable_value(
+                    &mut ui_state.tab,
+                    PluginManagerTab::Installed,
+                    format!("Installed ({})", manager.plugins.len()),
+                );
+                ui.selectable_value(
+                    &mut ui_state.tab,
+                    PluginManagerTab::Catalog,
+                    format!(
+                        "Signed Registries ({})",
+                        manager.registry_store.registries.len()
+                    ),
+                );
+                if let Some(ref busy) = ui_state.busy_status {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(busy)
+                            .size(11.5)
+                            .color(ui.visuals().hyperlink_color),
+                    );
                 }
             });
-
-            ui.label(
-                RichText::new(format!(
-                    "Plugins directory: {}",
-                    manager.plugins_dir().display()
-                ))
-                .size(11.5)
-                .color(ui.visuals().weak_text_color()),
-            );
-
             ui.separator();
 
-            if !manager.load_errors.is_empty() {
-                for err in &manager.load_errors {
-                    ui.label(
-                        RichText::new(format!("Load error: {err}"))
-                            .size(11.5)
-                            .color(Color32::from_rgb(235, 95, 90)),
+            match ui_state.tab {
+                PluginManagerTab::Installed => {
+                    show_installed_tab(manager, card_bg, card_border, ui, &mut action);
+                }
+                PluginManagerTab::Catalog => {
+                    show_catalog_tab(ui_state, manager, card_bg, card_border, ui, &mut action);
+                }
+            }
+        });
+
+    ui_state.open = keep_open;
+    action
+}
+
+fn show_installed_tab(
+    manager: &PluginManager,
+    card_bg: Color32,
+    card_border: Color32,
+    ui: &mut egui::Ui,
+    action: &mut Option<PluginManagerAction>,
+) {
+    ui.horizontal(|ui| {
+        if ui.button("Install Plugin Folder...").clicked() {
+            *action = Some(PluginManagerAction::InstallFolderDialog);
+        }
+        if ui.button("↻ Reload & Verify").clicked() {
+            *action = Some(PluginManagerAction::Reload);
+        }
+        ui.separator();
+        let mut dev_mode = manager.developer_mode();
+        if ui
+            .checkbox(&mut dev_mode, "Developer Mode (allow unsigned local WASM)")
+            .on_hover_text(
+                "Off by default. Enable only when testing your own locally built unsigned .wasm plugins. Signed hash/signature tampering is always blocked.",
+            )
+            .changed()
+        {
+            *action = Some(PluginManagerAction::SetDeveloperMode(dev_mode));
+        }
+    });
+
+    ui.label(
+        RichText::new(format!(
+            "Plugins directory: {}",
+            manager.plugins_dir().display()
+        ))
+        .size(11.5)
+        .color(ui.visuals().weak_text_color()),
+    );
+
+    ui.separator();
+
+    if !manager.load_errors.is_empty() {
+        for err in &manager.load_errors {
+            ui.label(
+                RichText::new(format!("Load error: {err}"))
+                    .size(11.5)
+                    .color(Color32::from_rgb(235, 95, 90)),
+            );
+        }
+        ui.separator();
+    }
+
+    if manager.plugins.is_empty() {
+        ui.add_space(12.0);
+        ui.label("No WASM plugins installed yet.");
+        ui.label(
+            RichText::new(
+                "Install from a local signed plugin folder or add a signed registry in the Signed Registries tab. Every plugin runs in an isolated WebAssembly sandbox with zero filesystem or network access.",
+            )
+            .size(12.0)
+            .color(ui.visuals().weak_text_color()),
+        );
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("notepadrs_plugin_manager_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for plugin in &manager.plugins {
+                render_plugin_card(plugin, manager, card_bg, card_border, ui, action);
+            }
+        });
+}
+
+fn show_catalog_tab(
+    ui_state: &mut PluginManagerUiState,
+    manager: &PluginManager,
+    card_bg: Color32,
+    card_border: Color32,
+    ui: &mut egui::Ui,
+    action: &mut Option<PluginManagerAction>,
+) {
+    ui.label(
+        RichText::new(
+            "Decentralized Dual-Key Registries: Each registry index is signed by its operator's pinned Ed25519 key (with expiration + anti-rollback sequence), while each plugin is independently signed by its author. Nothing downloads silently and every install/update requires explicit capability review.",
+        )
+        .size(11.5)
+        .color(ui.visuals().weak_text_color()),
+    );
+    ui.add_space(4.0);
+
+    // Add registry form
+    egui::CollapsingHeader::new("Add Signed Registry")
+        .default_open(manager.registry_store.registries.is_empty())
+        .show(ui, |ui| {
+            egui::Grid::new("add_registry_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.new_reg_name)
+                            .hint_text("e.g. NotepadRS First-Party / Community Feed")
+                            .desired_width(420.0),
                     );
+                    ui.end_row();
+
+                    ui.label("Index URL / Path:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.new_reg_url)
+                            .hint_text("https://.../registry.json (or local path)")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+
+                    ui.label("Pinned Public Key:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.new_reg_pubkey)
+                            .hint_text("64-hex-char Ed25519 verifying key")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                });
+
+            if ui.button("Add Registry").clicked() {
+                *action = Some(PluginManagerAction::AddRegistry(ConfiguredRegistry {
+                    name: ui_state.new_reg_name.clone(),
+                    index_source: ui_state.new_reg_url.clone(),
+                    pinned_public_key: ui_state.new_reg_pubkey.clone(),
+                    last_sequence: 0,
+                }));
+                ui_state.new_reg_name.clear();
+                ui_state.new_reg_url.clear();
+                ui_state.new_reg_pubkey.clear();
+            }
+        });
+
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                !manager.registry_store.registries.is_empty() && ui_state.busy_status.is_none(),
+                egui::Button::new("↻ Refresh Signed Catalogs"),
+            )
+            .clicked()
+        {
+            *action = Some(PluginManagerAction::RefreshRegistries);
+        }
+    });
+
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .id_salt("notepadrs_registry_catalog_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // Configured registries list
+            if !manager.registry_store.registries.is_empty() {
+                ui.label(RichText::new("Configured Registries").strong().size(12.0));
+                for (idx, reg) in manager.registry_store.registries.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&reg.name).strong().size(12.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "seq≥{} • key:{}… • {}",
+                                reg.last_sequence,
+                                &reg.pinned_public_key[..reg.pinned_public_key.len().min(12)],
+                                reg.index_source
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                        if ui.small_button("Remove").clicked() {
+                            *action = Some(PluginManagerAction::RemoveRegistry(idx));
+                        }
+                    });
                 }
                 ui.separator();
             }
 
-            if manager.plugins.is_empty() {
-                ui.add_space(12.0);
-                ui.label("No WASM plugins installed yet.");
+            if manager.cached_registries.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Click \"Install Plugin Folder...\" to add a signed plugin directory containing plugin.toml + .wasm. Every plugin runs inside an isolated WebAssembly sandbox with zero filesystem or network access and strict CPU/memory limits.",
+                        "Click \"Refresh Signed Catalogs\" to fetch and verify plugin listings.",
                     )
+                    .italics()
                     .size(12.0)
                     .color(ui.visuals().weak_text_color()),
                 );
                 return;
             }
 
-            egui::ScrollArea::vertical()
-                .id_salt("notepadrs_plugin_manager_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    for plugin in &manager.plugins {
-                        render_plugin_card(plugin, manager, card_bg, card_border, ui, &mut action);
-                    }
-                });
-        });
+            let green = Color32::from_rgb(80, 190, 115);
+            let amber = Color32::from_rgb(235, 170, 55);
 
-    *open = keep_open;
-    action
+            for (source, index) in &manager.cached_registries {
+                ui.label(
+                    RichText::new(format!(
+                        "{}  (seq #{}, {} plugin(s))",
+                        index.name,
+                        index.sequence,
+                        index.entries.len()
+                    ))
+                    .strong()
+                    .size(13.0),
+                );
+                ui.add_space(4.0);
+
+                for entry in &index.entries {
+                    let installed = manager.plugins.iter().find(|p| p.manifest.id == entry.id);
+                    let status_label = match installed {
+                        None => ("Available", Color32::from_rgb(100, 170, 240)),
+                        Some(p) if p.manifest.version == entry.version => ("Installed", green),
+                        Some(_) => ("Update Available", amber),
+                    };
+
+                    Frame::new()
+                        .fill(card_bg)
+                        .stroke(Stroke::new(1.0, card_border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(&entry.name).strong().size(13.0));
+                                ui.label(
+                                    RichText::new(format!("v{}", entry.version))
+                                        .size(11.5)
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("[{}]", status_label.0))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(status_label.1),
+                                );
+                            });
+                            if !entry.description.is_empty() {
+                                ui.label(RichText::new(&entry.description).size(12.0));
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "ID: {} • Author Key: {}… • SHA-256: {}…",
+                                    entry.id,
+                                    &entry.author_public_key
+                                        [..entry.author_public_key.len().min(12)],
+                                    &entry.wasm_sha256[..entry.wasm_sha256.len().min(12)]
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                            if !entry.capabilities.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Capabilities:").size(11.0).strong());
+                                    for cap in &entry.capabilities {
+                                        ui.label(
+                                            RichText::new(format!("[{}]", cap.as_str()))
+                                                .size(10.5)
+                                                .monospace(),
+                                        );
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                            let btn_text = if installed.is_some() {
+                                "Download Update & Review"
+                            } else {
+                                "Download & Review"
+                            };
+                            if ui
+                                .add_enabled(
+                                    ui_state.busy_status.is_none(),
+                                    egui::Button::new(btn_text),
+                                )
+                                .clicked()
+                            {
+                                *action = Some(PluginManagerAction::InstallFromRegistry {
+                                    registry_source: source.clone(),
+                                    entry: Box::new(entry.clone()),
+                                });
+                            }
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+        });
 }
 
 fn render_plugin_card(
@@ -178,7 +461,6 @@ fn render_plugin_card(
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
-            // Title row
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&plugin.manifest.name).strong().size(14.0));
                 ui.label(
@@ -186,7 +468,12 @@ fn render_plugin_card(
                         .size(12.0)
                         .color(ui.visuals().weak_text_color()),
                 );
-                ui.label(RichText::new(format!("[{badge_text}]")).size(11.0).strong().color(badge_color));
+                ui.label(
+                    RichText::new(format!("[{badge_text}]"))
+                        .size(11.0)
+                        .strong()
+                        .color(badge_color),
+                );
                 ui.label(RichText::new(format!("• {sig_text}")).size(11.0).color(sig_color));
             });
 
@@ -220,14 +507,9 @@ fn render_plugin_card(
                 meta_resp.on_hover_text(tip);
             }
 
-            // Security warnings
             match &plugin.trust {
                 TrustStatus::Tampered(reason) => {
-                    ui.label(
-                        RichText::new(format!("Blocked: {reason}"))
-                            .size(11.5)
-                            .color(red),
-                    );
+                    ui.label(RichText::new(format!("Blocked: {reason}")).size(11.5).color(red));
                 }
                 TrustStatus::UnsignedBlocked => {
                     ui.label(
@@ -277,7 +559,6 @@ fn render_plugin_card(
                 _ => {}
             }
 
-            // Requested capabilities
             if !plugin.manifest.capabilities.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Capabilities:").size(11.5).strong());
@@ -286,21 +567,28 @@ fn render_plugin_card(
                             &plugin.trust,
                             TrustStatus::CapabilityEscalation { added } if added.contains(cap)
                         );
-                        let cap_color = if is_escalated { red } else { ui.visuals().text_color() };
+                        let cap_color = if is_escalated {
+                            red
+                        } else {
+                            ui.visuals().text_color()
+                        };
                         ui.label(
                             RichText::new(format!("[{}]", cap.as_str()))
                                 .size(11.0)
                                 .monospace()
                                 .color(cap_color),
                         )
-                        .on_hover_text(format!("{} (Risk: {})", cap.description(), cap.risk().label()));
+                        .on_hover_text(format!(
+                            "{} (Risk: {})",
+                            cap.description(),
+                            cap.risk().label()
+                        ));
                     }
                 });
             }
 
             ui.add_space(4.0);
 
-            // Controls row
             ui.horizontal_wrapped(|ui| {
                 let can_approve = !plugin.verification.is_hard_blocked()
                     && !matches!(plugin.trust, TrustStatus::UnsignedBlocked);
@@ -347,7 +635,6 @@ fn render_plugin_card(
                     TrustStatus::Tampered(_) | TrustStatus::UnsignedBlocked => {}
                 }
 
-                // Quick-run command buttons when plugin is trusted and not in Safe Mode
                 if plugin.trust.can_execute() && !manager.safe_mode {
                     ui.separator();
                     for cmd in &plugin.manifest.commands {

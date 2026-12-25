@@ -11,6 +11,8 @@ pub const HOST_MAX_FUEL: u64 = 50_000_000;
 pub const HOST_DEFAULT_FUEL: u64 = 10_000_000;
 pub const HOST_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const HOST_MAX_NOTICE_BYTES: usize = 256;
+pub const HOST_MAX_DIAGNOSTICS: usize = 256;
+pub const HOST_MAX_DIAGNOSTIC_MESSAGE_BYTES: usize = 256;
 pub const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 pub const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_PLUGIN_COMMANDS: usize = 64;
@@ -39,12 +41,16 @@ pub enum PluginCapability {
     DocumentReadActive,
     #[serde(rename = "document:edit_active")]
     DocumentEditActive,
+    #[serde(rename = "document:read_metadata")]
+    DocumentReadMetadata,
     #[serde(rename = "selection:read")]
     SelectionRead,
     #[serde(rename = "selection:replace")]
     SelectionReplace,
     #[serde(rename = "ui:status_notice")]
     UiStatusNotice,
+    #[serde(rename = "ui:diagnostics")]
+    UiDiagnostics,
 }
 
 impl PluginCapability {
@@ -52,9 +58,11 @@ impl PluginCapability {
         match self {
             Self::DocumentReadActive => "document:read_active",
             Self::DocumentEditActive => "document:edit_active",
+            Self::DocumentReadMetadata => "document:read_metadata",
             Self::SelectionRead => "selection:read",
             Self::SelectionReplace => "selection:replace",
             Self::UiStatusNotice => "ui:status_notice",
+            Self::UiDiagnostics => "ui:diagnostics",
         }
     }
 
@@ -62,17 +70,25 @@ impl PluginCapability {
         match self {
             Self::DocumentReadActive => "Read the text of the currently active tab",
             Self::DocumentEditActive => "Replace the text of the currently active tab",
+            Self::DocumentReadMetadata => {
+                "Read active tab basename filename, language, and cursor line/column (no full path)"
+            }
             Self::SelectionRead => "Read the currently selected text in the active tab",
             Self::SelectionReplace => "Replace the currently selected text in the active tab",
             Self::UiStatusNotice => "Display short status messages in the status bar",
+            Self::UiDiagnostics => {
+                "Emit clickable line/column diagnostics to the Diagnostics panel"
+            }
         }
     }
 
     pub fn risk(self) -> CapabilityRisk {
         match self {
-            Self::DocumentReadActive | Self::SelectionRead | Self::UiStatusNotice => {
-                CapabilityRisk::Low
-            }
+            Self::DocumentReadActive
+            | Self::DocumentReadMetadata
+            | Self::SelectionRead
+            | Self::UiStatusNotice
+            | Self::UiDiagnostics => CapabilityRisk::Low,
             Self::DocumentEditActive | Self::SelectionReplace => CapabilityRisk::Medium,
         }
     }

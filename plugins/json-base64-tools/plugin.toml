@@ -10,11 +10,17 @@ capabilities = [
     "selection:read",
     "selection:replace",
     "ui:status_notice",
+    "ui:diagnostics",
 ]
 
 [limits]
 max_memory_mb = 16
 max_fuel = 25000000
+
+[[commands]]
+id = "json_validate"
+title = "Validate JSON (Diagnostics)"
+export = "cmd_json_validate"
 
 [[commands]]
 id = "json_pretty"

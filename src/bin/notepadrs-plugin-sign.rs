@@ -8,6 +8,10 @@ use notepadrs::fs_util::{
     atomic_write_private, create_new_private_file, read_regular_file_bounded,
 };
 use notepadrs::plugins::manifest::{PluginManifest, MAX_MANIFEST_BYTES, MAX_WASM_BYTES};
+use notepadrs::plugins::registry::{
+    now_unix_secs, sign_registry_index, verify_registry_index, SignedRegistryIndex,
+    MAX_REGISTRY_BYTES,
+};
 use notepadrs::plugins::security::{
     generate_keypair, sign_plugin, verify_plugin_package, VerificationStatus,
 };
@@ -19,7 +23,9 @@ fn usage() {
         "Usage:
   notepadrs-plugin-sign keygen <secret-key-output-file>
   notepadrs-plugin-sign sign <plugin-dir> <secret-key-file>
-  notepadrs-plugin-sign verify <plugin-dir>"
+  notepadrs-plugin-sign verify <plugin-dir>
+  notepadrs-plugin-sign sign-registry <registry.json> <secret-key-file>
+  notepadrs-plugin-sign verify-registry <registry.json> <pinned-pubkey-hex>"
     );
 }
 
@@ -72,11 +78,42 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Some("sign-registry") => {
+            let (Some(reg_file), Some(key_file)) = (args.get(1), args.get(2)) else {
+                usage();
+                return ExitCode::FAILURE;
+            };
+            if let Err(e) = cmd_sign_registry(Path::new(reg_file), Path::new(key_file)) {
+                eprintln!("Sign registry failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some("verify-registry") => {
+            let (Some(reg_file), Some(pinned_pk)) = (args.get(1), args.get(2)) else {
+                usage();
+                return ExitCode::FAILURE;
+            };
+            if let Err(e) = cmd_verify_registry(Path::new(reg_file), pinned_pk) {
+                eprintln!("Verify registry failed: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         _ => {
             usage();
             ExitCode::FAILURE
         }
     }
+}
+
+fn read_secret_key_hex(key_file: &Path) -> Result<String, String> {
+    let mut secret_bytes = read_regular_file_bounded(key_file, MAX_KEYFILE_BYTES)
+        .map_err(|e| format!("Could not read {}: {e}", key_file.display()))?;
+    let secret_hex = String::from_utf8(secret_bytes.clone())
+        .map_err(|_| format!("{} is not valid UTF-8", key_file.display()));
+    secret_bytes.zeroize();
+    secret_hex
 }
 
 fn cmd_sign(plugin_dir: &Path, key_file: &Path) -> Result<(), String> {
@@ -90,11 +127,7 @@ fn cmd_sign(plugin_dir: &Path, key_file: &Path) -> Result<(), String> {
     let wasm_path = plugin_dir.join(&manifest.wasm);
     let wasm_bytes = read_regular_file_bounded(&wasm_path, MAX_WASM_BYTES)
         .map_err(|e| format!("Could not read {}: {e}", wasm_path.display()))?;
-    let mut secret_bytes = read_regular_file_bounded(key_file, MAX_KEYFILE_BYTES)
-        .map_err(|e| format!("Could not read {}: {e}", key_file.display()))?;
-    let mut secret_hex = String::from_utf8(secret_bytes.clone())
-        .map_err(|_| format!("{} is not valid UTF-8", key_file.display()))?;
-    secret_bytes.zeroize();
+    let mut secret_hex = read_secret_key_hex(key_file)?;
 
     let bundle_res = sign_plugin(&manifest, &wasm_bytes, &secret_hex);
     secret_hex.zeroize();
@@ -141,4 +174,48 @@ fn cmd_verify(plugin_dir: &Path) -> Result<(), String> {
         )),
         VerificationStatus::InvalidSignature { reason } => Err(reason),
     }
+}
+
+fn cmd_sign_registry(reg_file: &Path, key_file: &Path) -> Result<(), String> {
+    let raw_bytes = read_regular_file_bounded(reg_file, MAX_REGISTRY_BYTES)
+        .map_err(|e| format!("Could not read {}: {e}", reg_file.display()))?;
+    let mut index: SignedRegistryIndex =
+        serde_json::from_slice(&raw_bytes).map_err(|e| format!("Invalid registry JSON: {e}"))?;
+
+    let mut secret_hex = read_secret_key_hex(key_file)?;
+    let sign_res = sign_registry_index(&mut index, &secret_hex);
+    secret_hex.zeroize();
+    let pk_hex = sign_res?;
+
+    let serialized = serde_json::to_string_pretty(&index)
+        .map_err(|e| format!("Failed to serialize registry JSON: {e}"))?;
+    atomic_write_private(reg_file, serialized.as_bytes())
+        .map_err(|e| format!("Failed to write {}: {e}", reg_file.display()))?;
+
+    println!(
+        "Signed registry `{}` (seq={}, entries={})",
+        index.registry_id,
+        index.sequence,
+        index.entries.len()
+    );
+    println!("  Registry Public Key: {pk_hex}");
+    println!("  Expires (Unix):      {}", index.expires_at_unix);
+    Ok(())
+}
+
+fn cmd_verify_registry(reg_file: &Path, pinned_pk: &str) -> Result<(), String> {
+    let raw_bytes = read_regular_file_bounded(reg_file, MAX_REGISTRY_BYTES)
+        .map_err(|e| format!("Could not read {}: {e}", reg_file.display()))?;
+    let index: SignedRegistryIndex =
+        serde_json::from_slice(&raw_bytes).map_err(|e| format!("Invalid registry JSON: {e}"))?;
+
+    verify_registry_index(&index, pinned_pk, 1, now_unix_secs())?;
+    println!(
+        "VERIFIED REGISTRY (Ed25519): {} ({}) seq={} entries={}",
+        index.name,
+        index.registry_id,
+        index.sequence,
+        index.entries.len()
+    );
+    Ok(())
 }

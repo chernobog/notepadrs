@@ -448,6 +448,7 @@ impl<'a> PreviewRenderer<'a> {
             f32::INFINITY,
             &[],
             None,
+            None,
         );
 
         Frame::new()

@@ -1,6 +1,40 @@
-use notepadrs_plugin_sdk::{read_input, set_notice, write_output};
+use notepadrs_plugin_sdk::{
+    emit_diagnostic, read_input, set_notice, write_output, DIAG_ERROR, DIAG_INFO,
+};
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[no_mangle]
+pub extern "C" fn cmd_json_validate() -> i32 {
+    let input = match read_input() {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    match serde_json::from_str::<serde_json::Value>(&input) {
+        Ok(val) => {
+            let kind = match &val {
+                serde_json::Value::Object(m) => format!("JSON object ({} key(s))", m.len()),
+                serde_json::Value::Array(a) => format!("JSON array ({} item(s))", a.len()),
+                serde_json::Value::String(_) => "JSON string".to_owned(),
+                serde_json::Value::Number(_) => "JSON number".to_owned(),
+                serde_json::Value::Bool(_) => "JSON boolean".to_owned(),
+                serde_json::Value::Null => "JSON null".to_owned(),
+            };
+            let msg = format!("Valid {kind}");
+            let _ = emit_diagnostic(DIAG_INFO, 1, 1, &msg);
+            let _ = set_notice(&msg);
+            0
+        }
+        Err(e) => {
+            let line = e.line().max(1) as u32;
+            let col = e.column().max(1) as u32;
+            let msg = format!("Invalid JSON: {e}");
+            let _ = emit_diagnostic(DIAG_ERROR, line, col, &msg);
+            let _ = set_notice(&format!("JSON syntax error at Ln {line}, Col {col}"));
+            0
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn cmd_json_pretty() -> i32 {
@@ -23,6 +57,12 @@ pub extern "C" fn cmd_json_pretty() -> i32 {
             }
         },
         Err(e) => {
+            let _ = emit_diagnostic(
+                DIAG_ERROR,
+                e.line().max(1) as u32,
+                e.column().max(1) as u32,
+                &format!("Invalid JSON: {e}"),
+            );
             let _ = set_notice(&format!("Invalid JSON: {e}"));
             1
         }
@@ -50,6 +90,12 @@ pub extern "C" fn cmd_json_minify() -> i32 {
             }
         },
         Err(e) => {
+            let _ = emit_diagnostic(
+                DIAG_ERROR,
+                e.line().max(1) as u32,
+                e.column().max(1) as u32,
+                &format!("Invalid JSON: {e}"),
+            );
             let _ = set_notice(&format!("Invalid JSON: {e}"));
             1
         }
@@ -122,10 +168,7 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
-    let cleaned: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if cleaned.len() % 4 != 0 {
         return Err("Invalid Base64 length");
     }

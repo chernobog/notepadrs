@@ -12,9 +12,12 @@ pub enum MenuAction {
     Save,
     SaveAs,
     SaveAll,
+    ReloadFromDisk,
     CloseActiveTab,
     CloseAllTabs,
     Exit,
+    Undo,
+    Redo,
     TrimTrailingWhitespace,
     DuplicateCurrentLine,
     OpenFind,
@@ -24,10 +27,12 @@ pub enum MenuAction {
     FindInOpenTabs,
     FindInFiles,
     OpenQuickSwitcher,
+    OpenCommandPalette,
     OpenGotoLine,
     ToggleSidebar,
     ToggleSplitView,
     ToggleMarkdownPreview,
+    ToggleDiagnostics,
     ToggleWordWrap,
     ToggleLineNumbers,
     ToggleDarkMode,
@@ -97,6 +102,10 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 action = Some(MenuAction::SaveAll);
                 ui.close();
             }
+            if app.active_doc().path.is_some() && ui.button("Reload from Disk").clicked() {
+                action = Some(MenuAction::ReloadFromDisk);
+                ui.close();
+            }
             ui.separator();
             if ui
                 .add(egui::Button::new("Close Tab").shortcut_text("Ctrl+W"))
@@ -117,6 +126,23 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
         });
 
         ui.menu_button("Edit", |ui| {
+            let can_undo = app.active_doc().undo.can_undo();
+            let can_redo = app.active_doc().undo.can_redo();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z"))
+                .clicked()
+            {
+                action = Some(MenuAction::Undo);
+                ui.close();
+            }
+            if ui
+                .add_enabled(can_redo, egui::Button::new("Redo").shortcut_text("Ctrl+Y"))
+                .clicked()
+            {
+                action = Some(MenuAction::Redo);
+                ui.close();
+            }
+            ui.separator();
             if ui
                 .add(egui::Button::new("Duplicate Current Line").shortcut_text("Ctrl+D"))
                 .clicked()
@@ -143,6 +169,21 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
         });
 
         ui.menu_button("Search", |ui| {
+            if ui
+                .add(egui::Button::new("Command Palette...").shortcut_text("Ctrl+Shift+P"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenCommandPalette);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Quick Switcher...").shortcut_text("Ctrl+P"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenQuickSwitcher);
+                ui.close();
+            }
+            ui.separator();
             if ui
                 .add(egui::Button::new("Find...").shortcut_text("Ctrl+F"))
                 .clicked()
@@ -185,13 +226,6 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
             }
             ui.separator();
             if ui
-                .add(egui::Button::new("Quick Switcher...").shortcut_text("Ctrl+P"))
-                .clicked()
-            {
-                action = Some(MenuAction::OpenQuickSwitcher);
-                ui.close();
-            }
-            if ui
                 .add(egui::Button::new("Go to Line...").shortcut_text("Ctrl+G"))
                 .clicked()
             {
@@ -217,6 +251,11 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 .changed()
             {
                 action = Some(MenuAction::ToggleMarkdownPreview);
+                ui.close();
+            }
+            let mut diag = app.diagnostics.open;
+            if ui.checkbox(&mut diag, "Diagnostics Panel").changed() {
+                action = Some(MenuAction::ToggleDiagnostics);
                 ui.close();
             }
             ui.separator();
