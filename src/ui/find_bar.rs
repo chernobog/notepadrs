@@ -109,11 +109,7 @@ pub fn show_find_bar(state: &mut FindPanelState, ui: &mut Ui) -> Option<FindActi
             {
                 action = Some(FindAction::FindPrev);
             }
-            if ui
-                .button("Next")
-                .on_hover_text("Next Match (F3)")
-                .clicked()
-            {
+            if ui.button("Next").on_hover_text("Next Match (F3)").clicked() {
                 action = Some(FindAction::FindNext);
             }
 

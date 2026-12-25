@@ -15,6 +15,10 @@ pub struct AppSettings {
     pub dark_mode: bool,
     pub font_size: f32,
     pub show_line_numbers: bool,
+    pub show_sidebar: bool,
+    pub workspace_root: Option<PathBuf>,
+    pub split_view: bool,
+    pub markdown_preview: bool,
 }
 
 impl Default for AppSettings {
@@ -24,6 +28,10 @@ impl Default for AppSettings {
             dark_mode: true,
             font_size: 14.0,
             show_line_numbers: true,
+            show_sidebar: false,
+            workspace_root: None,
+            split_view: false,
+            markdown_preview: false,
         }
     }
 }
@@ -239,8 +247,7 @@ mod tests {
         // 2. Clean disk-backed file
         let disk_path = dir.path().join("hello.rs");
         fs::write(&disk_path, "fn main() {}\n").unwrap();
-        let disk_doc =
-            Document::open_from_path(2, disk_path.clone(), "Rust".to_owned()).unwrap();
+        let disk_doc = Document::open_from_path(2, disk_path.clone(), "Rust".to_owned()).unwrap();
 
         // 3. Modified disk-backed file (unsaved edits should survive restart)
         let dirty_path = dir.path().join("notes.md");
@@ -255,6 +262,7 @@ mod tests {
             dark_mode: false,
             font_size: 16.0,
             show_line_numbers: true,
+            ..Default::default()
         };
 
         store

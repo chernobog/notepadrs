@@ -8,13 +8,20 @@ pub enum StatusAction {
     SetLineEnding(LineEnding),
     SetEncoding(TextEncoding),
     SetLanguage(String),
+    ToggleSidebar,
+    ToggleSplitView,
+    ToggleMarkdownPreview,
     ResetZoom,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_status_bar(
     doc: &Document,
     languages: &[String],
     font_size: f32,
+    show_sidebar: bool,
+    split_view: bool,
+    markdown_preview: bool,
     notice: Option<&str>,
     ui: &mut Ui,
 ) -> Option<StatusAction> {
@@ -23,9 +30,33 @@ pub fn show_status_bar(
     let zoom_pct = ((font_size / 14.0) * 100.0).round() as u32;
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
 
-        // Left: clickable Language selector + transient notice
+        // Left: quick layout toggles + clickable Language selector + transient notice
+        if ui
+            .selectable_label(show_sidebar, RichText::new("Sidebar").size(11.5))
+            .on_hover_text("Toggle Notes Sidebar (Ctrl+B)")
+            .clicked()
+        {
+            action = Some(StatusAction::ToggleSidebar);
+        }
+        if ui
+            .selectable_label(split_view, RichText::new("Split").size(11.5))
+            .on_hover_text("Toggle Split View (Ctrl+\\)")
+            .clicked()
+        {
+            action = Some(StatusAction::ToggleSplitView);
+        }
+        if ui
+            .selectable_label(markdown_preview, RichText::new("Preview").size(11.5))
+            .on_hover_text("Toggle Markdown Preview (Ctrl+Shift+M)")
+            .clicked()
+        {
+            action = Some(StatusAction::ToggleMarkdownPreview);
+        }
+
+        ui.separator();
+
         ui.menu_button(RichText::new(&doc.language).size(12.0), |ui| {
             egui::ScrollArea::vertical()
                 .max_height(320.0)

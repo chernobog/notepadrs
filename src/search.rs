@@ -1,6 +1,10 @@
-use regex::{Regex, RegexBuilder};
+use std::fs;
+use std::path::{Path, PathBuf};
 
-use crate::document::byte_to_char_index;
+use regex::{Regex, RegexBuilder};
+use walkdir::WalkDir;
+
+use crate::document::{byte_to_char_index, decode_bytes, Document};
 
 /// Configuration for Find & Replace operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +47,82 @@ pub struct SearchResult {
     pub error: Option<String>,
 }
 
+/// Identifies where a multi-document search hit lives.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SearchTarget {
+    OpenTab {
+        doc_id: u64,
+        title: String,
+        path: Option<PathBuf>,
+    },
+    DiskFile {
+        path: PathBuf,
+    },
+}
+
+impl SearchTarget {
+    pub fn display_label(&self) -> String {
+        match self {
+            Self::OpenTab { title, path, .. } => {
+                if let Some(p) = path {
+                    format!("{title}  ({})", p.display())
+                } else {
+                    format!("{title}  (unsaved)")
+                }
+            }
+            Self::DiskFile { path } => path.display().to_string(),
+        }
+    }
+}
+
+/// A single search hit inside either an open tab or a file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSearchHit {
+    pub target: SearchTarget,
+    pub line: usize,
+    pub col: usize,
+    pub char_start: usize,
+    pub char_end: usize,
+    /// Trimmed single-line context around the hit.
+    pub line_preview: String,
+    /// Byte span `(start, end)` of the matched text within `line_preview`.
+    pub preview_match_range: (usize, usize),
+}
+
+/// Aggregated results for Find in Open Tabs / Find in Files.
+#[derive(Debug, Clone, Default)]
+pub struct MultiSearchReport {
+    pub query: String,
+    pub hits: Vec<FileSearchHit>,
+    pub files_searched: usize,
+    pub files_matched: usize,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Configuration for recursive Find in Files.
+#[derive(Debug, Clone)]
+pub struct FindInFilesOptions {
+    pub search: SearchOptions,
+    pub directory: PathBuf,
+    /// Optional comma/semicolon/whitespace separated patterns like `*.rs, *.md`.
+    pub file_filter: String,
+    pub max_file_size_bytes: u64,
+    pub max_hits: usize,
+}
+
+impl Default for FindInFilesOptions {
+    fn default() -> Self {
+        Self {
+            search: SearchOptions::default(),
+            directory: PathBuf::new(),
+            file_filter: String::new(),
+            max_file_size_bytes: 2 * 1024 * 1024,
+            max_hits: 2000,
+        }
+    }
+}
+
 /// Builds a compiled regex representing the user's search options.
 fn build_regex(opts: &SearchOptions) -> Result<Regex, String> {
     let base = if opts.use_regex {
@@ -80,6 +160,13 @@ pub fn find_all(text: &str, opts: &SearchOptions) -> SearchResult {
         }
     };
 
+    SearchResult {
+        matches: find_all_with_regex(text, &re),
+        error: None,
+    }
+}
+
+fn find_all_with_regex(text: &str, re: &Regex) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
     let mut last_byte = 0usize;
     let mut last_char = 0usize;
@@ -112,10 +199,284 @@ pub fn find_all(text: &str, opts: &SearchOptions) -> SearchResult {
         });
     }
 
-    SearchResult {
-        matches,
-        error: None,
+    matches
+}
+
+/// Builds a concise single-line preview snippet for a match and returns `(preview, (match_start, match_end), col_1based)`.
+fn build_line_preview(text: &str, m: &SearchMatch) -> (String, (usize, usize), usize) {
+    let line_start = text[..m.byte_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = text[m.byte_start..]
+        .find('\n')
+        .map(|i| m.byte_start + i)
+        .unwrap_or(text.len());
+
+    let col = text[line_start..m.byte_start].chars().count() + 1;
+    let full_line = &text[line_start..line_end];
+
+    let trimmed_start_bytes = full_line.len() - full_line.trim_start().len();
+    let effective_start = line_start + trimmed_start_bytes;
+    let snippet_source = &text[effective_start..line_end];
+
+    let rel_start = m.byte_start.saturating_sub(effective_start);
+    let rel_end = m.byte_end.min(line_end).saturating_sub(effective_start);
+
+    // Cap very long minified lines cleanly around the match.
+    const MAX_PREVIEW_CHARS: usize = 160;
+    if snippet_source.chars().count() <= MAX_PREVIEW_CHARS {
+        return (
+            snippet_source.to_owned(),
+            (
+                rel_start.min(snippet_source.len()),
+                rel_end.min(snippet_source.len()),
+            ),
+            col,
+        );
     }
+
+    let match_char_offset = snippet_source[..rel_start.min(snippet_source.len())]
+        .chars()
+        .count();
+    let window_char_start = match_char_offset.saturating_sub(40);
+    let win_byte_start = snippet_source
+        .char_indices()
+        .nth(window_char_start)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let win_byte_end = snippet_source[win_byte_start..]
+        .char_indices()
+        .nth(MAX_PREVIEW_CHARS)
+        .map(|(idx, _)| win_byte_start + idx)
+        .unwrap_or(snippet_source.len());
+
+    let mut preview = String::new();
+    let mut prefix_len = 0usize;
+    if win_byte_start > 0 {
+        preview.push('…');
+        prefix_len = '…'.len_utf8();
+    }
+    preview.push_str(&snippet_source[win_byte_start..win_byte_end]);
+    if win_byte_end < snippet_source.len() {
+        preview.push('…');
+    }
+
+    let preview_len = preview.len();
+    let adj_start = (prefix_len + rel_start.saturating_sub(win_byte_start)).min(preview_len);
+    let adj_end = (prefix_len + rel_end.saturating_sub(win_byte_start)).min(preview_len);
+    (preview, (adj_start, adj_end), col)
+}
+
+/// Searches across all currently open tabs (including unsaved scratchpads).
+pub fn search_open_tabs(documents: &[Document], opts: &SearchOptions) -> MultiSearchReport {
+    let mut report = MultiSearchReport {
+        query: opts.query.clone(),
+        ..Default::default()
+    };
+    if opts.query.is_empty() {
+        return report;
+    }
+
+    let re = match build_regex(opts) {
+        Ok(re) => re,
+        Err(err) => {
+            report.error = Some(err);
+            return report;
+        }
+    };
+
+    const MAX_TAB_HITS: usize = 5000;
+
+    for doc in documents {
+        report.files_searched += 1;
+        let matches = find_all_with_regex(&doc.content, &re);
+        if matches.is_empty() {
+            continue;
+        }
+        report.files_matched += 1;
+        let target = SearchTarget::OpenTab {
+            doc_id: doc.id,
+            title: doc.title.clone(),
+            path: doc.path.clone(),
+        };
+
+        for m in matches {
+            if report.hits.len() >= MAX_TAB_HITS {
+                report.truncated = true;
+                return report;
+            }
+            let (line_preview, preview_match_range, col) = build_line_preview(&doc.content, &m);
+            report.hits.push(FileSearchHit {
+                target: target.clone(),
+                line: m.line,
+                col,
+                char_start: m.char_start,
+                char_end: m.char_end,
+                line_preview,
+                preview_match_range,
+            });
+        }
+    }
+
+    report
+}
+
+/// Recursively searches text files in `opts.directory`, skipping binary files and common build dirs.
+pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
+    let mut report = MultiSearchReport {
+        query: opts.search.query.clone(),
+        ..Default::default()
+    };
+    if opts.search.query.is_empty() {
+        return report;
+    }
+    if !opts.directory.is_dir() {
+        report.error = Some(format!(
+            "Directory does not exist: {}",
+            opts.directory.display()
+        ));
+        return report;
+    }
+
+    let re = match build_regex(&opts.search) {
+        Ok(re) => re,
+        Err(err) => {
+            report.error = Some(err);
+            return report;
+        }
+    };
+
+    let patterns = parse_filter_patterns(&opts.file_filter);
+
+    let walker = WalkDir::new(&opts.directory)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e.path(), e.depth()));
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !matches_file_filter(path, &patterns) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > opts.max_file_size_bytes {
+            continue;
+        }
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        if is_likely_binary(&bytes) {
+            continue;
+        }
+
+        report.files_searched += 1;
+        let (text, _, _) = decode_bytes(&bytes);
+        let matches = find_all_with_regex(&text, &re);
+        if matches.is_empty() {
+            continue;
+        }
+
+        report.files_matched += 1;
+        let target = SearchTarget::DiskFile {
+            path: path.to_path_buf(),
+        };
+
+        for m in matches {
+            if report.hits.len() >= opts.max_hits {
+                report.truncated = true;
+                return report;
+            }
+            let (line_preview, preview_match_range, col) = build_line_preview(&text, &m);
+            report.hits.push(FileSearchHit {
+                target: target.clone(),
+                line: m.line,
+                col,
+                char_start: m.char_start,
+                char_end: m.char_end,
+                line_preview,
+                preview_match_range,
+            });
+        }
+    }
+
+    report
+}
+
+/// Returns true for directories that should be skipped by default during workspace walks/searches.
+pub fn is_ignored_dir(path: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    matches!(
+        name,
+        ".git" | "target" | "node_modules" | ".hg" | ".svn" | "__pycache__" | ".venv"
+    )
+}
+
+fn parse_filter_patterns(filter: &str) -> Vec<String> {
+    filter
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "*" && *s != "*.*")
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
+}
+
+/// Simple wildcard matcher supporting `*` and `?` (case-insensitive) against filenames.
+pub fn matches_file_filter(path: &Path, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    patterns.iter().any(|pat| wildcard_match(pat, &lower))
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Checks if a buffer appears to be binary (contains NUL bytes outside UTF-16 BOM files).
+fn is_likely_binary(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let check_len = bytes.len().min(8192);
+    bytes[..check_len].contains(&0)
 }
 
 /// Finds the next or previous match index relative to `cursor_char`.
@@ -188,7 +549,8 @@ pub fn replace_all(text: &str, opts: &SearchOptions) -> Result<(String, usize), 
     }
 
     let replaced = if opts.use_regex {
-        re.replace_all(text, opts.replace_with.as_str()).into_owned()
+        re.replace_all(text, opts.replace_with.as_str())
+            .into_owned()
     } else {
         re.replace_all(text, regex::NoExpand(opts.replace_with.as_str()))
             .into_owned()
@@ -200,6 +562,7 @@ pub fn replace_all(text: &str, opts: &SearchOptions) -> Result<(String, usize), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn case_insensitive_and_whole_word_search() {
@@ -267,5 +630,54 @@ mod tests {
         let (updated, count) = replace_all("Cost: PRICE", &opts).unwrap();
         assert_eq!(count, 1);
         assert_eq!(updated, "Cost: $100");
+    }
+
+    #[test]
+    fn search_open_tabs_collects_hits_and_snippets() {
+        let mut d1 = Document::new_untitled(1, 1);
+        d1.content = "alpha\n  find me here\nomega".to_owned();
+        let mut d2 = Document::new_untitled(2, 2);
+        d2.content = "nothing matching".to_owned();
+        let mut d3 = Document::new_untitled(3, 3);
+        d3.content = "FIND again!".to_owned();
+
+        let opts = SearchOptions {
+            query: "find".to_owned(),
+            ..Default::default()
+        };
+        let report = search_open_tabs(&[d1, d2, d3], &opts);
+        assert_eq!(report.files_searched, 3);
+        assert_eq!(report.files_matched, 2);
+        assert_eq!(report.hits.len(), 2);
+        assert_eq!(report.hits[0].line, 2);
+        assert_eq!(report.hits[0].col, 3);
+        assert_eq!(report.hits[0].line_preview, "find me here");
+        assert_eq!(report.hits[0].preview_match_range, (0, 4));
+    }
+
+    #[test]
+    fn search_in_files_respects_filter_and_skips_binary_and_ignored_dirs() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("notes.md"), "# Todo\nBuild rustpad\n").unwrap();
+        fs::write(dir.path().join("lib.rs"), "// rustpad core\n").unwrap();
+        fs::write(dir.path().join("binary.bin"), b"\0\x01rustpad\0").unwrap();
+        fs::create_dir(dir.path().join("target")).unwrap();
+        fs::write(dir.path().join("target/ignored.rs"), "rustpad").unwrap();
+
+        let opts = FindInFilesOptions {
+            search: SearchOptions {
+                query: "rustpad".to_owned(),
+                ..Default::default()
+            },
+            directory: dir.path().to_path_buf(),
+            file_filter: "*.md, *.rs".to_owned(),
+            ..Default::default()
+        };
+
+        let report = search_in_files(&opts);
+        assert!(report.error.is_none());
+        assert_eq!(report.files_searched, 2);
+        assert_eq!(report.files_matched, 2);
+        assert_eq!(report.hits.len(), 2);
     }
 }

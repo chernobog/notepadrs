@@ -358,10 +358,7 @@ mod tests {
     fn detects_languages_from_extensions_and_shebang() {
         let hl = SyntaxHighlighter::new();
         assert_eq!(hl.detect_language(Some(Path::new("main.rs")), ""), "Rust");
-        assert_eq!(
-            hl.detect_language(Some(Path::new("app.py")), ""),
-            "Python"
-        );
+        assert_eq!(hl.detect_language(Some(Path::new("app.py")), ""), "Python");
         assert_eq!(
             hl.detect_language(Some(Path::new("readme.md")), ""),
             "Markdown"
@@ -387,7 +384,15 @@ mod tests {
                 ..Default::default()
             },
         );
-        let job = hl.layout_job(src, "Rust", true, 14.0, f32::INFINITY, &res.matches, Some(0));
+        let job = hl.layout_job(
+            src,
+            "Rust",
+            true,
+            14.0,
+            f32::INFINITY,
+            &res.matches,
+            Some(0),
+        );
         assert_eq!(job.text, src);
         assert!(job.sections.len() > 1);
         assert!(job

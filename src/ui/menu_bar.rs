@@ -8,6 +8,7 @@ use crate::ui::RustpadApp;
 pub enum MenuAction {
     NewTab,
     OpenFiles,
+    OpenFolder,
     Save,
     SaveAs,
     SaveAll,
@@ -20,7 +21,13 @@ pub enum MenuAction {
     OpenReplace,
     FindNext,
     FindPrev,
+    FindInOpenTabs,
+    FindInFiles,
+    OpenQuickSwitcher,
     OpenGotoLine,
+    ToggleSidebar,
+    ToggleSplitView,
+    ToggleMarkdownPreview,
     ToggleWordWrap,
     ToggleLineNumbers,
     ToggleDarkMode,
@@ -41,6 +48,9 @@ pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
     let word_wrap = app.settings.word_wrap;
     let show_line_numbers = app.settings.show_line_numbers;
     let dark_mode = app.settings.dark_mode;
+    let show_sidebar = app.settings.show_sidebar;
+    let split_view = app.settings.split_view;
+    let markdown_preview = app.settings.markdown_preview;
 
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
@@ -56,6 +66,10 @@ pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
                 .clicked()
             {
                 action = Some(MenuAction::OpenFiles);
+                ui.close();
+            }
+            if ui.button("Open Notes Folder...").clicked() {
+                action = Some(MenuAction::OpenFolder);
                 ui.close();
             }
             ui.separator();
@@ -137,6 +151,17 @@ pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
                 action = Some(MenuAction::OpenReplace);
                 ui.close();
             }
+            if ui
+                .add(egui::Button::new("Find in All Open Tabs...").shortcut_text("Ctrl+Shift+F"))
+                .clicked()
+            {
+                action = Some(MenuAction::FindInOpenTabs);
+                ui.close();
+            }
+            if ui.button("Find in Files...").clicked() {
+                action = Some(MenuAction::FindInFiles);
+                ui.close();
+            }
             ui.separator();
             if ui
                 .add(egui::Button::new("Find Next").shortcut_text("F3"))
@@ -154,6 +179,13 @@ pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
             }
             ui.separator();
             if ui
+                .add(egui::Button::new("Quick Switcher...").shortcut_text("Ctrl+P"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenQuickSwitcher);
+                ui.close();
+            }
+            if ui
                 .add(egui::Button::new("Go to Line...").shortcut_text("Ctrl+G"))
                 .clicked()
             {
@@ -163,6 +195,25 @@ pub fn show_menu_bar(app: &mut RustpadApp, ui: &mut Ui) -> Option<MenuAction> {
         });
 
         ui.menu_button("View", |ui| {
+            let mut sb = show_sidebar;
+            if ui.checkbox(&mut sb, "Notes Sidebar (Ctrl+B)").changed() {
+                action = Some(MenuAction::ToggleSidebar);
+                ui.close();
+            }
+            let mut split = split_view;
+            if ui.checkbox(&mut split, "Split View (Ctrl+\\)").changed() {
+                action = Some(MenuAction::ToggleSplitView);
+                ui.close();
+            }
+            let mut preview = markdown_preview;
+            if ui
+                .checkbox(&mut preview, "Markdown Preview (Ctrl+Shift+M)")
+                .changed()
+            {
+                action = Some(MenuAction::ToggleMarkdownPreview);
+                ui.close();
+            }
+            ui.separator();
             let mut wrap = word_wrap;
             if ui.checkbox(&mut wrap, "Word Wrap (Alt+Z)").changed() {
                 action = Some(MenuAction::ToggleWordWrap);

@@ -1,6 +1,12 @@
-use egui::{Color32, CornerRadius, Margin, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::document::Document;
+
+/// Tracks active pointer drag-to-reorder state across frames.
+#[derive(Debug, Default)]
+pub struct TabDragState {
+    pub dragging_idx: Option<usize>,
+}
 
 /// Actions emitted by the tab bar.
 #[derive(Debug, Clone)]
@@ -10,13 +16,17 @@ pub enum TabAction {
     CloseOthers(usize),
     CloseAll,
     NewTab,
+    Move { from: usize, to: usize },
+    OpenInSplit(usize),
     CopyPath(String),
 }
 
 pub fn show_tab_bar(
     documents: &[Document],
     active_tab: usize,
+    split_tab: Option<usize>,
     dark_mode: bool,
+    drag_state: &mut TabDragState,
     ui: &mut Ui,
 ) -> Option<TabAction> {
     let mut action = None;
@@ -31,10 +41,20 @@ pub fn show_tab_bar(
     } else {
         Color32::from_rgb(232, 235, 240)
     };
+    let dragging_bg = if dark_mode {
+        Color32::from_rgb(52, 60, 76)
+    } else {
+        Color32::from_rgb(218, 228, 244)
+    };
     let accent_color = if dark_mode {
         Color32::from_rgb(92, 184, 116)
     } else {
         Color32::from_rgb(46, 139, 87)
+    };
+    let split_accent_color = if dark_mode {
+        Color32::from_rgb(90, 155, 230)
+    } else {
+        Color32::from_rgb(45, 115, 200)
     };
     let dirty_dot_color = Color32::from_rgb(228, 92, 82);
     let border_color = if dark_mode {
@@ -42,6 +62,8 @@ pub fn show_tab_bar(
     } else {
         Color32::from_rgb(198, 204, 214)
     };
+
+    let mut tab_rects: Vec<Rect> = Vec::with_capacity(documents.len());
 
     egui::ScrollArea::horizontal()
         .id_salt("rustpad_tab_bar_scroll")
@@ -52,7 +74,16 @@ pub fn show_tab_bar(
 
                 for (idx, doc) in documents.iter().enumerate() {
                     let is_active = idx == active_tab;
-                    let fill = if is_active { active_bg } else { inactive_bg };
+                    let is_split_tab = split_tab == Some(idx);
+                    let is_dragging = drag_state.dragging_idx == Some(idx);
+
+                    let fill = if is_dragging {
+                        dragging_bg
+                    } else if is_active {
+                        active_bg
+                    } else {
+                        inactive_bg
+                    };
 
                     let frame = egui::Frame::new()
                         .fill(fill)
@@ -82,7 +113,7 @@ pub fn show_tab_bar(
                                 egui::Label::new(
                                     RichText::new(&doc.title).size(12.5).color(text_color),
                                 )
-                                .sense(Sense::click()),
+                                .sense(Sense::click_and_drag()),
                             );
 
                             if title_resp.clicked() {
@@ -90,6 +121,9 @@ pub fn show_tab_bar(
                             }
                             if title_resp.middle_clicked() {
                                 action = Some(TabAction::Close(idx));
+                            }
+                            if title_resp.drag_started() {
+                                drag_state.dragging_idx = Some(idx);
                             }
 
                             let close_btn = ui.add(
@@ -103,62 +137,98 @@ pub fn show_tab_bar(
                         });
                     });
 
-                    // Paint Notepad++-style colored top accent stripe on the active tab.
+                    let rect = frame_resp.response.rect;
+                    tab_rects.push(rect);
+
+                    // Paint Notepad++-style colored top accent stripe on active / split tabs.
                     if is_active {
-                        let rect = frame_resp.response.rect;
-                        let top_bar = egui::Rect::from_min_max(
+                        let top_bar = Rect::from_min_max(
                             rect.left_top(),
-                            egui::pos2(rect.right(), rect.top() + 2.5),
+                            Pos2::new(rect.right(), rect.top() + 2.5),
                         );
                         ui.painter().rect_filled(top_bar, 1.0, accent_color);
+                    } else if is_split_tab {
+                        let top_bar = Rect::from_min_max(
+                            rect.left_top(),
+                            Pos2::new(rect.right(), rect.top() + 2.5),
+                        );
+                        ui.painter().rect_filled(top_bar, 1.0, split_accent_color);
                     }
 
-                    // Show full file path on hover and right-click context menu.
-                    let tab_resp = frame_resp.response.interact(Sense::click());
+                    // Whole-tab click, drag-to-reorder, hover tooltip, and context menu.
+                    let tab_resp = frame_resp.response.interact(Sense::click_and_drag());
                     if tab_resp.clicked() && action.is_none() {
                         action = Some(TabAction::Select(idx));
                     }
                     if tab_resp.middle_clicked() {
                         action = Some(TabAction::Close(idx));
                     }
+                    if tab_resp.drag_started() {
+                        drag_state.dragging_idx = Some(idx);
+                    }
 
-                    if let Some(path) = &doc.path {
-                        let path_str = path.display().to_string();
-                        tab_resp.clone().on_hover_text(&path_str);
-                        tab_resp.context_menu(|ui| {
-                            if ui.button("Close").clicked() {
-                                action = Some(TabAction::Close(idx));
-                                ui.close();
-                            }
-                            if ui.button("Close Others").clicked() {
-                                action = Some(TabAction::CloseOthers(idx));
-                                ui.close();
-                            }
-                            if ui.button("Close All").clicked() {
-                                action = Some(TabAction::CloseAll);
-                                ui.close();
-                            }
+                    let path_str = doc.path.as_ref().map(|p| p.display().to_string());
+                    if let Some(ref p) = path_str {
+                        tab_resp.clone().on_hover_text(p);
+                    }
+                    tab_resp.context_menu(|ui| {
+                        if ui.button("Open in Split View").clicked() {
+                            action = Some(TabAction::OpenInSplit(idx));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Close").clicked() {
+                            action = Some(TabAction::Close(idx));
+                            ui.close();
+                        }
+                        if ui.button("Close Others").clicked() {
+                            action = Some(TabAction::CloseOthers(idx));
+                            ui.close();
+                        }
+                        if ui.button("Close All").clicked() {
+                            action = Some(TabAction::CloseAll);
+                            ui.close();
+                        }
+                        if let Some(ref p) = path_str {
                             ui.separator();
                             if ui.button("Copy Full Path").clicked() {
-                                action = Some(TabAction::CopyPath(path_str.clone()));
+                                action = Some(TabAction::CopyPath(p.clone()));
                                 ui.close();
                             }
-                        });
-                    } else {
-                        tab_resp.context_menu(|ui| {
-                            if ui.button("Close").clicked() {
-                                action = Some(TabAction::Close(idx));
-                                ui.close();
+                        }
+                    });
+                }
+
+                // Draw insertion indicator and handle drop when dragging a tab.
+                if let Some(from_idx) = drag_state.dragging_idx {
+                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                        let target_idx = compute_drop_index(&tab_rects, pointer.x, from_idx);
+
+                        if target_idx != from_idx && !tab_rects.is_empty() {
+                            let indicator_x = if target_idx < from_idx {
+                                tab_rects[target_idx].left() - 1.0
+                            } else {
+                                tab_rects[target_idx].right() + 1.0
+                            };
+                            let top = tab_rects[0].top();
+                            let bottom = tab_rects[0].bottom();
+                            ui.painter().line_segment(
+                                [Pos2::new(indicator_x, top), Pos2::new(indicator_x, bottom)],
+                                Stroke::new(2.5, accent_color),
+                            );
+                        }
+
+                        if ui.input(|i| i.pointer.any_released()) {
+                            if target_idx != from_idx {
+                                action = Some(TabAction::Move {
+                                    from: from_idx,
+                                    to: target_idx,
+                                });
                             }
-                            if ui.button("Close Others").clicked() {
-                                action = Some(TabAction::CloseOthers(idx));
-                                ui.close();
-                            }
-                            if ui.button("Close All").clicked() {
-                                action = Some(TabAction::CloseAll);
-                                ui.close();
-                            }
-                        });
+                            drag_state.dragging_idx = None;
+                        }
+                    } else if !ui.input(|i| i.pointer.primary_down()) {
+                        drag_state.dragging_idx = None;
                     }
                 }
 
@@ -177,4 +247,17 @@ pub fn show_tab_bar(
         });
 
     action
+}
+
+/// Maps a horizontal pointer coordinate to the target tab index during drag-and-drop.
+fn compute_drop_index(rects: &[Rect], pointer_x: f32, fallback: usize) -> usize {
+    if rects.is_empty() {
+        return fallback;
+    }
+    for (idx, rect) in rects.iter().enumerate() {
+        if pointer_x <= rect.center().x {
+            return idx;
+        }
+    }
+    rects.len() - 1
 }

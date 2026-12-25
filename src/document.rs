@@ -175,7 +175,8 @@ impl Document {
         let char_count = self.content.chars().count();
         let line_count = self.content.bytes().filter(|&b| b == b'\n').count() + 1;
         let word_count = self.content.split_whitespace().count();
-        let (cursor_line, cursor_col) = char_index_to_line_col(&self.content, self.cursor_char_index);
+        let (cursor_line, cursor_col) =
+            char_index_to_line_col(&self.content, self.cursor_char_index);
 
         let (selected_chars, selected_lines) = match self.selection_char_range {
             Some((start, end)) if end > start => {
@@ -211,7 +212,10 @@ impl Document {
 /// Decodes raw file bytes into normalized LF text, returning detected encoding and line ending.
 pub fn decode_bytes(bytes: &[u8]) -> (String, TextEncoding, LineEnding) {
     let (raw_text, encoding) = if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        (String::from_utf8_lossy(rest).into_owned(), TextEncoding::Utf8Bom)
+        (
+            String::from_utf8_lossy(rest).into_owned(),
+            TextEncoding::Utf8Bom,
+        )
     } else if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (cow, _, _) = UTF_16LE.decode(rest);
         (cow.into_owned(), TextEncoding::Utf16Le)

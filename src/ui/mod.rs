@@ -1,26 +1,40 @@
 pub mod editor;
 pub mod find_bar;
+pub mod markdown_preview;
 pub mod menu_bar;
+pub mod quick_switcher;
+pub mod search_results;
+pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
 
+use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use egui::{Key, Modifiers, ViewportCommand};
+use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
 
-use crate::document::{
-    char_to_byte_index, line_to_char_index, Document, LineEnding, TextEncoding,
+use crate::document::{char_to_byte_index, line_to_char_index, Document, LineEnding, TextEncoding};
+use crate::search::{
+    find_all, next_match_index, replace_all, replace_match, search_in_files, search_open_tabs,
+    FileSearchHit, FindInFilesOptions, SearchTarget,
 };
-use crate::search::{find_all, next_match_index, replace_all, replace_match};
 use crate::session::{AppSettings, SessionStore};
 use crate::syntax::SyntaxHighlighter;
 
 use editor::show_editor;
 use find_bar::{show_find_bar, FindAction, FindPanelState};
+use markdown_preview::{
+    show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
+};
 use menu_bar::{show_menu_bar, MenuAction};
+use quick_switcher::{show_quick_switcher, QuickSwitchAction, QuickSwitcherState};
+use search_results::{
+    show_search_results_panel, MultiSearchScope, SearchResultsAction, SearchResultsState,
+};
+use sidebar::{show_sidebar, SidebarAction, SidebarState};
 use status_bar::{show_status_bar, StatusAction};
-use tab_bar::{show_tab_bar, TabAction};
+use tab_bar::{show_tab_bar, TabAction, TabDragState};
 
 const MIN_FONT_SIZE: f32 = 9.0;
 const MAX_FONT_SIZE: f32 = 36.0;
@@ -28,19 +42,33 @@ const DEFAULT_FONT_SIZE: f32 = 14.0;
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(1200);
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
+/// Which editor pane currently owns focus when Split View is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorPane {
+    Left,
+    Right,
+}
+
 pub struct RustpadApp {
     pub documents: Vec<Document>,
     pub active_tab: usize,
+    pub split_tab: Option<usize>,
+    pub active_pane: EditorPane,
     pub next_tab_id: u64,
     pub next_untitled_number: usize,
     pub settings: AppSettings,
     pub session_store: SessionStore,
     pub highlighter: SyntaxHighlighter,
     pub find_state: FindPanelState,
+    pub search_results: SearchResultsState,
+    pub sidebar: SidebarState,
+    pub quick_switcher: QuickSwitcherState,
+    pub tab_drag: TabDragState,
 
     session_dirty: bool,
     last_change_at: Option<Instant>,
-    pending_cursor_select: Option<(usize, usize)>,
+    pending_left_cursor: Option<(usize, usize)>,
+    pending_right_cursor: Option<(usize, usize)>,
     goto_line_open: bool,
     goto_line_input: String,
     focus_goto_input: bool,
@@ -69,18 +97,42 @@ impl RustpadApp {
                 (vec![first], 0, 2, 2, AppSettings::default())
             };
 
+        let mut sidebar = SidebarState::default();
+        if let Some(root) = settings.workspace_root.clone() {
+            if root.is_dir() {
+                sidebar.set_root(root);
+            }
+        }
+
+        let split_tab = if settings.split_view {
+            Some(if documents.len() > 1 {
+                (active_tab + 1) % documents.len()
+            } else {
+                active_tab
+            })
+        } else {
+            None
+        };
+
         let mut app = Self {
             documents,
             active_tab,
+            split_tab,
+            active_pane: EditorPane::Left,
             next_tab_id,
             next_untitled_number,
             settings,
             session_store,
             highlighter,
             find_state: FindPanelState::default(),
+            search_results: SearchResultsState::default(),
+            sidebar,
+            quick_switcher: QuickSwitcherState::default(),
+            tab_drag: TabDragState::default(),
             session_dirty: false,
             last_change_at: None,
-            pending_cursor_select: None,
+            pending_left_cursor: None,
+            pending_right_cursor: None,
             goto_line_open: false,
             goto_line_input: String::new(),
             focus_goto_input: false,
@@ -91,18 +143,43 @@ impl RustpadApp {
         };
 
         for path in initial_files {
-            app.open_path(path);
+            if path.is_dir() {
+                app.set_workspace_folder(path);
+            } else {
+                app.open_path(path);
+            }
         }
 
         app
     }
 
+    /// Returns the index of the document currently focused (Left or Right split pane).
+    pub fn focused_doc_idx(&self) -> usize {
+        if self.settings.split_view && self.active_pane == EditorPane::Right {
+            if let Some(idx) = self.split_tab {
+                if idx < self.documents.len() {
+                    return idx;
+                }
+            }
+        }
+        self.active_tab.min(self.documents.len().saturating_sub(1))
+    }
+
     pub fn active_doc(&self) -> &Document {
-        &self.documents[self.active_tab]
+        &self.documents[self.focused_doc_idx()]
     }
 
     pub fn active_doc_mut(&mut self) -> &mut Document {
-        &mut self.documents[self.active_tab]
+        let idx = self.focused_doc_idx();
+        &mut self.documents[idx]
+    }
+
+    fn set_pending_cursor_for_focused_pane(&mut self, range: (usize, usize)) {
+        if self.settings.split_view && self.active_pane == EditorPane::Right {
+            self.pending_right_cursor = Some(range);
+        } else {
+            self.pending_left_cursor = Some(range);
+        }
     }
 
     fn set_notice(&mut self, msg: impl Into<String>) {
@@ -150,7 +227,9 @@ impl RustpadApp {
         self.next_tab_id += 1;
         self.next_untitled_number += 1;
         self.documents.push(doc);
-        self.active_tab = self.documents.len() - 1;
+        let new_idx = self.documents.len() - 1;
+        self.active_tab = new_idx;
+        self.active_pane = EditorPane::Left;
         self.refresh_search();
         self.save_session_now();
     }
@@ -161,6 +240,36 @@ impl RustpadApp {
                 self.open_path(path);
             }
         }
+    }
+
+    pub fn open_folder_dialog(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.set_workspace_folder(dir);
+        }
+    }
+
+    pub fn set_workspace_folder(&mut self, dir: PathBuf) {
+        self.sidebar.set_root(dir.clone());
+        self.settings.workspace_root = Some(dir.clone());
+        self.settings.show_sidebar = true;
+        self.search_results.directory_input = dir.display().to_string();
+        self.set_notice(format!("Opened folder: {}", dir.display()));
+        self.save_session_now();
+    }
+
+    pub fn create_note_in_folder(&mut self, path: PathBuf) {
+        if !path.exists() {
+            let heading = path
+                .file_stem()
+                .map(|s| format!("# {}\n\n", s.to_string_lossy()))
+                .unwrap_or_default();
+            if let Err(err) = fs::write(&path, heading) {
+                self.set_notice(format!("Could not create note: {err}"));
+                return;
+            }
+        }
+        self.sidebar.refresh();
+        self.open_path(path);
     }
 
     pub fn open_path(&mut self, path: PathBuf) {
@@ -174,12 +283,13 @@ impl RustpadApp {
                 .unwrap_or(false)
         }) {
             self.active_tab = existing_idx;
+            self.active_pane = EditorPane::Left;
             self.refresh_search();
             self.save_session_now();
             return;
         }
 
-        let first_line_hint = std::fs::read_to_string(&path)
+        let first_line_hint = fs::read_to_string(&path)
             .ok()
             .and_then(|s| s.lines().next().map(str::to_owned))
             .unwrap_or_default();
@@ -202,6 +312,7 @@ impl RustpadApp {
                     self.documents.push(doc);
                     self.active_tab = self.documents.len() - 1;
                 }
+                self.active_pane = EditorPane::Left;
                 self.refresh_search();
                 self.save_session_now();
             }
@@ -249,13 +360,13 @@ impl RustpadApp {
             let detected_lang = self.highlighter.detect_language(Some(&path), &first_line);
             match self.documents[idx].save_to_path(&path) {
                 Ok(()) => {
-                    if self.documents[idx].language == "Plain Text"
-                        && detected_lang != "Plain Text"
+                    if self.documents[idx].language == "Plain Text" && detected_lang != "Plain Text"
                     {
                         self.documents[idx].language = detected_lang;
                     }
                     let title = self.documents[idx].title.clone();
                     self.set_notice(format!("Saved as {title}"));
+                    self.sidebar.refresh();
                     self.save_session_now();
                     true
                 }
@@ -283,6 +394,70 @@ impl RustpadApp {
         }
     }
 
+    /// Reorders a tab from index `from` to index `to`, keeping active & split tab indices aligned.
+    pub fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.documents.len() || to >= self.documents.len() || from == to {
+            return;
+        }
+
+        let doc = self.documents.remove(from);
+        self.documents.insert(to, doc);
+
+        self.active_tab = remap_index_after_move(self.active_tab, from, to);
+        if let Some(st) = self.split_tab {
+            self.split_tab = Some(remap_index_after_move(st, from, to));
+        }
+
+        self.mark_session_dirty();
+    }
+
+    pub fn toggle_split_view(&mut self) {
+        self.settings.split_view = !self.settings.split_view;
+        if self.settings.split_view {
+            if self.split_tab.is_none() || self.split_tab.unwrap_or(0) >= self.documents.len() {
+                self.split_tab = Some(if self.documents.len() > 1 {
+                    (self.active_tab + 1) % self.documents.len()
+                } else {
+                    self.active_tab
+                });
+            }
+        } else {
+            self.active_pane = EditorPane::Left;
+        }
+        self.mark_session_dirty();
+    }
+
+    pub fn open_tab_in_split(&mut self, idx: usize) {
+        if idx >= self.documents.len() {
+            return;
+        }
+        self.settings.split_view = true;
+        self.split_tab = Some(idx);
+        self.active_pane = EditorPane::Right;
+        self.mark_session_dirty();
+    }
+
+    pub fn swap_split_panes(&mut self) {
+        if let Some(right_idx) = self.split_tab {
+            if right_idx < self.documents.len() {
+                let left_idx = self.active_tab;
+                self.active_tab = right_idx;
+                self.split_tab = Some(left_idx);
+                self.mark_session_dirty();
+            }
+        }
+    }
+
+    pub fn toggle_markdown_preview(&mut self) {
+        self.settings.markdown_preview = !self.settings.markdown_preview;
+        self.mark_session_dirty();
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.settings.show_sidebar = !self.settings.show_sidebar;
+        self.mark_session_dirty();
+    }
+
     pub fn request_close_tab(&mut self, idx: usize) {
         if idx >= self.documents.len() {
             return;
@@ -307,10 +482,16 @@ impl RustpadApp {
             self.next_untitled_number += 1;
             self.documents.push(fresh);
             self.active_tab = 0;
-        } else if self.active_tab >= self.documents.len() {
-            self.active_tab = self.documents.len() - 1;
-        } else if idx < self.active_tab {
-            self.active_tab = self.active_tab.saturating_sub(1);
+            self.split_tab = if self.settings.split_view {
+                Some(0)
+            } else {
+                None
+            };
+        } else {
+            self.active_tab = remap_index_after_remove(self.active_tab, idx, self.documents.len());
+            if let Some(st) = self.split_tab {
+                self.split_tab = Some(remap_index_after_remove(st, idx, self.documents.len()));
+            }
         }
         self.refresh_search();
         self.save_session_now();
@@ -324,6 +505,9 @@ impl RustpadApp {
         self.documents.clear();
         self.documents.push(kept);
         self.active_tab = 0;
+        if self.settings.split_view {
+            self.split_tab = Some(0);
+        }
         self.refresh_search();
         self.save_session_now();
     }
@@ -335,6 +519,9 @@ impl RustpadApp {
         self.next_untitled_number += 1;
         self.documents.push(fresh);
         self.active_tab = 0;
+        if self.settings.split_view {
+            self.split_tab = Some(0);
+        }
         self.refresh_search();
         self.save_session_now();
     }
@@ -351,6 +538,69 @@ impl RustpadApp {
         self.find_state.show_replace = with_replace;
         self.find_state.request_focus_query = true;
         self.refresh_search();
+    }
+
+    fn open_multi_search_panel(&mut self, scope: MultiSearchScope) {
+        if let Some(sel) = self.selected_text_in_active_doc() {
+            if !sel.is_empty() && !sel.contains('\n') && sel.len() <= 200 {
+                self.search_results.options.query = sel;
+            }
+        }
+        if self.search_results.directory_input.is_empty() {
+            if let Some(root) = &self.settings.workspace_root {
+                self.search_results.directory_input = root.display().to_string();
+            } else if let Some(parent) = self.active_doc().path.as_ref().and_then(|p| p.parent()) {
+                self.search_results.directory_input = parent.display().to_string();
+            }
+        }
+        self.search_results.scope = scope;
+        self.search_results.open = true;
+        self.search_results.request_focus_query = true;
+    }
+
+    pub fn run_multi_search(&mut self) {
+        let report = match self.search_results.scope {
+            MultiSearchScope::OpenTabs => {
+                search_open_tabs(&self.documents, &self.search_results.options)
+            }
+            MultiSearchScope::Directory => {
+                let dir = PathBuf::from(self.search_results.directory_input.trim());
+                let opts = FindInFilesOptions {
+                    search: self.search_results.options.clone(),
+                    directory: dir,
+                    file_filter: self.search_results.file_filter.clone(),
+                    ..Default::default()
+                };
+                search_in_files(&opts)
+            }
+        };
+        self.search_results.report = Some(report);
+    }
+
+    pub fn open_search_hit(&mut self, hit: FileSearchHit) {
+        match hit.target {
+            SearchTarget::OpenTab { doc_id, path, .. } => {
+                if let Some(idx) = self.documents.iter().position(|d| d.id == doc_id) {
+                    self.active_tab = idx;
+                    self.active_pane = EditorPane::Left;
+                } else if let Some(p) = path {
+                    self.open_path(p);
+                }
+            }
+            SearchTarget::DiskFile { path } => {
+                self.open_path(path);
+            }
+        }
+        self.pending_left_cursor = Some((hit.char_start, hit.char_end));
+        self.active_pane = EditorPane::Left;
+        self.refresh_search();
+    }
+
+    fn open_quick_switcher(&mut self) {
+        self.quick_switcher.open = true;
+        self.quick_switcher.query.clear();
+        self.quick_switcher.selected_idx = 0;
+        self.quick_switcher.request_focus = true;
     }
 
     fn selected_text_in_active_doc(&self) -> Option<String> {
@@ -371,7 +621,8 @@ impl RustpadApp {
             self.find_state.active_match = None;
             return;
         }
-        let text = &self.documents[self.active_tab].content;
+        let focused = self.focused_doc_idx();
+        let text = &self.documents[focused].content;
         self.find_state.result = find_all(text, &self.find_state.options);
         if self.find_state.result.matches.is_empty() {
             self.find_state.active_match = None;
@@ -413,7 +664,7 @@ impl RustpadApp {
         if let Some(idx) = target {
             let m = self.find_state.result.matches[idx];
             self.find_state.active_match = Some(idx);
-            self.pending_cursor_select = Some((m.char_start, m.char_end));
+            self.set_pending_cursor_for_focused_pane((m.char_start, m.char_end));
         }
     }
 
@@ -441,13 +692,14 @@ impl RustpadApp {
 
         let m = self.find_state.result.matches[idx];
         let opts = self.find_state.options.clone();
-        match replace_match(&self.documents[self.active_tab].content, &m, &opts) {
+        let focused = self.focused_doc_idx();
+        match replace_match(&self.documents[focused].content, &m, &opts) {
             Ok((updated, caret)) => {
-                let doc = self.active_doc_mut();
+                let doc = &mut self.documents[focused];
                 doc.content = updated;
                 doc.is_dirty = true;
                 doc.cursor_char_index = caret;
-                self.pending_cursor_select = Some((caret, caret));
+                self.set_pending_cursor_for_focused_pane((caret, caret));
                 self.mark_session_dirty();
                 self.refresh_search();
                 // Automatically highlight the next occurrence just like Notepad++.
@@ -459,10 +711,11 @@ impl RustpadApp {
 
     fn replace_all_matches(&mut self) {
         let opts = self.find_state.options.clone();
-        match replace_all(&self.documents[self.active_tab].content, &opts) {
+        let focused = self.focused_doc_idx();
+        match replace_all(&self.documents[focused].content, &opts) {
             Ok((updated, count)) => {
                 if count > 0 {
-                    let doc = self.active_doc_mut();
+                    let doc = &mut self.documents[focused];
                     doc.content = updated;
                     doc.is_dirty = true;
                     self.mark_session_dirty();
@@ -507,7 +760,7 @@ impl RustpadApp {
         doc.content.insert_str(line_end, &insert_str);
         doc.is_dirty = true;
         let new_caret = doc.cursor_char_index + line_text.chars().count() + 1;
-        self.pending_cursor_select = Some((new_caret, new_caret));
+        self.set_pending_cursor_for_focused_pane((new_caret, new_caret));
         self.mark_session_dirty();
         self.refresh_search();
     }
@@ -568,11 +821,25 @@ impl RustpadApp {
             if i.consume_key(cmd, Key::W) {
                 actions.push(MenuAction::CloseActiveTab);
             }
-            if i.consume_key(cmd, Key::F) {
+            if i.consume_key(cmd_shift, Key::F) {
+                actions.push(MenuAction::FindInOpenTabs);
+            } else if i.consume_key(cmd, Key::F) {
                 actions.push(MenuAction::OpenFind);
             }
             if i.consume_key(cmd, Key::H) {
                 actions.push(MenuAction::OpenReplace);
+            }
+            if i.consume_key(cmd, Key::P) {
+                actions.push(MenuAction::OpenQuickSwitcher);
+            }
+            if i.consume_key(cmd, Key::B) {
+                actions.push(MenuAction::ToggleSidebar);
+            }
+            if i.consume_key(cmd, Key::Backslash) {
+                actions.push(MenuAction::ToggleSplitView);
+            }
+            if i.consume_key(cmd_shift, Key::M) {
+                actions.push(MenuAction::ToggleMarkdownPreview);
             }
             if i.consume_key(cmd, Key::G) {
                 actions.push(MenuAction::OpenGotoLine);
@@ -620,12 +887,16 @@ impl RustpadApp {
         }
 
         if escape_pressed {
-            if self.goto_line_open {
+            if self.quick_switcher.open {
+                self.quick_switcher.open = false;
+            } else if self.goto_line_open {
                 self.goto_line_open = false;
             } else if self.close_confirm_tab.is_some() {
                 self.close_confirm_tab = None;
             } else if self.find_state.open {
                 self.find_state.open = false;
+            } else if self.search_results.open {
+                self.search_results.open = false;
             }
         }
     }
@@ -639,7 +910,11 @@ impl RustpadApp {
                 .collect()
         });
         for path in dropped {
-            self.open_path(path);
+            if path.is_dir() {
+                self.set_workspace_folder(path);
+            } else {
+                self.open_path(path);
+            }
         }
     }
 
@@ -647,14 +922,20 @@ impl RustpadApp {
         match action {
             MenuAction::NewTab => self.new_tab(),
             MenuAction::OpenFiles => self.open_files_dialog(),
+            MenuAction::OpenFolder => self.open_folder_dialog(),
             MenuAction::Save => {
-                self.save_tab(self.active_tab);
+                let idx = self.focused_doc_idx();
+                self.save_tab(idx);
             }
             MenuAction::SaveAs => {
-                self.save_tab_as(self.active_tab);
+                let idx = self.focused_doc_idx();
+                self.save_tab_as(idx);
             }
             MenuAction::SaveAll => self.save_all(),
-            MenuAction::CloseActiveTab => self.request_close_tab(self.active_tab),
+            MenuAction::CloseActiveTab => {
+                let idx = self.focused_doc_idx();
+                self.request_close_tab(idx);
+            }
             MenuAction::CloseAllTabs => self.close_all_tabs(),
             MenuAction::Exit => {
                 self.save_session_now();
@@ -666,11 +947,17 @@ impl RustpadApp {
             MenuAction::OpenReplace => self.open_find_panel(true),
             MenuAction::FindNext => self.find_step(true),
             MenuAction::FindPrev => self.find_step(false),
+            MenuAction::FindInOpenTabs => self.open_multi_search_panel(MultiSearchScope::OpenTabs),
+            MenuAction::FindInFiles => self.open_multi_search_panel(MultiSearchScope::Directory),
+            MenuAction::OpenQuickSwitcher => self.open_quick_switcher(),
             MenuAction::OpenGotoLine => {
                 self.goto_line_open = true;
                 self.goto_line_input.clear();
                 self.focus_goto_input = true;
             }
+            MenuAction::ToggleSidebar => self.toggle_sidebar(),
+            MenuAction::ToggleSplitView => self.toggle_split_view(),
+            MenuAction::ToggleMarkdownPreview => self.toggle_markdown_preview(),
             MenuAction::ToggleWordWrap => {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 self.mark_session_dirty();
@@ -733,7 +1020,7 @@ impl RustpadApp {
         }
         if let Some(target_line) = jump_target {
             let char_idx = line_to_char_index(&self.active_doc().content, target_line);
-            self.pending_cursor_select = Some((char_idx, char_idx));
+            self.set_pending_cursor_for_focused_pane((char_idx, char_idx));
             self.goto_line_open = false;
         }
     }
@@ -825,10 +1112,22 @@ impl eframe::App for RustpadApp {
             self.execute_menu_action(action, &ctx);
         }
 
-        // 2. Multi-tab Bar
+        // 2. Multi-Tab Bar (with draggable reordering & split-tab indicator)
+        let visible_split_tab = if self.settings.split_view {
+            self.split_tab
+        } else {
+            None
+        };
         let tab_action = egui::Panel::top("rustpad_tab_bar")
             .show(ui, |ui| {
-                show_tab_bar(&self.documents, self.active_tab, self.settings.dark_mode, ui)
+                show_tab_bar(
+                    &self.documents,
+                    self.active_tab,
+                    visible_split_tab,
+                    self.settings.dark_mode,
+                    &mut self.tab_drag,
+                    ui,
+                )
             })
             .inner;
         if let Some(action) = tab_action {
@@ -836,6 +1135,7 @@ impl eframe::App for RustpadApp {
                 TabAction::Select(idx) => {
                     if idx < self.documents.len() {
                         self.active_tab = idx;
+                        self.active_pane = EditorPane::Left;
                         self.refresh_search();
                         self.mark_session_dirty();
                     }
@@ -844,6 +1144,8 @@ impl eframe::App for RustpadApp {
                 TabAction::CloseOthers(idx) => self.close_other_tabs(idx),
                 TabAction::CloseAll => self.close_all_tabs(),
                 TabAction::NewTab => self.new_tab(),
+                TabAction::Move { from, to } => self.move_tab(from, to),
+                TabAction::OpenInSplit(idx) => self.open_tab_in_split(idx),
                 TabAction::CopyPath(p) => {
                     ctx.copy_text(p);
                     self.set_notice("Copied full path to clipboard");
@@ -851,7 +1153,7 @@ impl eframe::App for RustpadApp {
             }
         }
 
-        // 3. Dockable Find / Replace Panel
+        // 3. Dockable Find / Replace Bar
         if self.find_state.open {
             let find_action = egui::Panel::top("rustpad_find_bar")
                 .show(ui, |ui| show_find_bar(&mut self.find_state, ui))
@@ -873,15 +1175,21 @@ impl eframe::App for RustpadApp {
             }
         }
 
-        // 4. Bottom Status Bar (declare before CentralPanel so it reserves bottom space)
+        // 4. Bottom Status Bar
         let notice = self.current_notice().map(str::to_owned);
         let languages: Vec<String> = self.highlighter.languages().to_vec();
+        let sidebar_open = self.settings.show_sidebar;
+        let split_view = self.settings.split_view;
+        let markdown_preview = self.settings.markdown_preview;
         let status_action = egui::Panel::bottom("rustpad_status_bar")
             .show(ui, |ui| {
                 show_status_bar(
                     self.active_doc(),
                     &languages,
                     self.settings.font_size,
+                    sidebar_open,
+                    split_view,
+                    markdown_preview,
                     notice.as_deref(),
                     ui,
                 )
@@ -892,6 +1200,9 @@ impl eframe::App for RustpadApp {
                 StatusAction::SetLineEnding(le) => self.set_line_ending(le),
                 StatusAction::SetEncoding(enc) => self.set_encoding(enc),
                 StatusAction::SetLanguage(lang) => self.set_language(lang),
+                StatusAction::ToggleSidebar => self.toggle_sidebar(),
+                StatusAction::ToggleSplitView => self.toggle_split_view(),
+                StatusAction::ToggleMarkdownPreview => self.toggle_markdown_preview(),
                 StatusAction::ResetZoom => {
                     self.settings.font_size = DEFAULT_FONT_SIZE;
                     self.mark_session_dirty();
@@ -899,7 +1210,137 @@ impl eframe::App for RustpadApp {
             }
         }
 
-        // 5. Central Code Editor + Line Number Gutter
+        // 5. Bottom Search Results Panel (Find in Open Tabs / Find in Files)
+        if self.search_results.open {
+            let ws_root = self.settings.workspace_root.clone();
+            let dark_mode = self.settings.dark_mode;
+            let search_action = egui::Panel::bottom("rustpad_search_results")
+                .resizable(true)
+                .default_size(210.0)
+                .min_size(110.0)
+                .show(ui, |ui| {
+                    show_search_results_panel(
+                        &mut self.search_results,
+                        ws_root.as_ref(),
+                        dark_mode,
+                        ui,
+                    )
+                })
+                .inner;
+            if let Some(action) = search_action {
+                match action {
+                    SearchResultsAction::RunSearch => self.run_multi_search(),
+                    SearchResultsAction::PickDirectory => {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.search_results.directory_input = dir.display().to_string();
+                        }
+                    }
+                    SearchResultsAction::OpenHit(hit) => self.open_search_hit(hit),
+                    SearchResultsAction::Close => self.search_results.open = false,
+                }
+            }
+        }
+
+        // 6. Left Notes & Folder Sidebar
+        if self.settings.show_sidebar {
+            let dark_mode = self.settings.dark_mode;
+            let focused_idx = self.focused_doc_idx();
+            let sidebar_action = egui::Panel::left("rustpad_sidebar")
+                .resizable(true)
+                .default_size(235.0)
+                .min_size(165.0)
+                .max_size(460.0)
+                .show(ui, |ui| {
+                    show_sidebar(
+                        &mut self.sidebar,
+                        &self.documents,
+                        focused_idx,
+                        dark_mode,
+                        ui,
+                    )
+                })
+                .inner;
+            if let Some(action) = sidebar_action {
+                match action {
+                    SidebarAction::OpenFolderDialog => self.open_folder_dialog(),
+                    SidebarAction::SelectTab(idx) => {
+                        if idx < self.documents.len() {
+                            self.active_tab = idx;
+                            self.active_pane = EditorPane::Left;
+                            self.refresh_search();
+                            self.mark_session_dirty();
+                        }
+                    }
+                    SidebarAction::OpenFile(path) => self.open_path(path),
+                    SidebarAction::CreateNoteInFolder(path) => self.create_note_in_folder(path),
+                    SidebarAction::NewScratchpad => self.new_tab(),
+                    SidebarAction::Refresh => {
+                        self.sidebar.refresh();
+                        self.set_notice("Refreshed folder tree");
+                    }
+                }
+            }
+        }
+
+        // 7. Right Live Markdown Preview Pane (optional)
+        if self.settings.markdown_preview {
+            let focused_idx = self.focused_doc_idx();
+            let preview_title = self.documents[focused_idx].title.clone();
+            let preview_markdown = self.documents[focused_idx].content.clone();
+            let dark_mode = self.settings.dark_mode;
+            let font_size = self.settings.font_size;
+
+            let mut close_preview = false;
+            let preview_action = egui::Panel::right("rustpad_markdown_preview")
+                .resizable(true)
+                .default_size(420.0)
+                .min_size(220.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Markdown Preview — {preview_title}"))
+                                .strong()
+                                .size(12.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Close Preview")
+                                .clicked()
+                            {
+                                close_preview = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    show_markdown_preview(
+                        &preview_markdown,
+                        &mut self.highlighter,
+                        dark_mode,
+                        font_size,
+                        ui,
+                    )
+                })
+                .inner;
+
+            if close_preview {
+                self.toggle_markdown_preview();
+            } else if let Some(MarkdownPreviewAction::ToggleTaskCheckbox(task_idx)) = preview_action
+            {
+                if let Some(updated) =
+                    toggle_markdown_task_checkbox(&self.documents[focused_idx].content, task_idx)
+                {
+                    self.documents[focused_idx].content = updated;
+                    self.documents[focused_idx].is_dirty = true;
+                    self.mark_session_dirty();
+                    if self.find_state.open {
+                        self.refresh_search();
+                    }
+                }
+            }
+        }
+
+        // 8. Right Split View Editor Pane (optional)
         let dark_mode = self.settings.dark_mode;
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
@@ -915,25 +1356,149 @@ impl eframe::App for RustpadApp {
             None
         };
 
+        if self.settings.split_view {
+            let right_idx = self
+                .split_tab
+                .filter(|&i| i < self.documents.len())
+                .unwrap_or(self.active_tab);
+            self.split_tab = Some(right_idx);
+
+            let tab_titles: Vec<(usize, String, bool)> = self
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (i, d.title.clone(), d.is_dirty))
+                .collect();
+            let right_focused = self.active_pane == EditorPane::Right;
+            let right_matches: &[_] = if right_focused { &matches } else { &[] };
+            let right_active_match = if right_focused { active_match } else { None };
+
+            let mut select_right_tab = None;
+            let mut do_swap = false;
+            let mut do_close_split = false;
+
+            let right_res = egui::Panel::right("rustpad_split_pane")
+                .resizable(true)
+                .default_size(440.0)
+                .min_size(220.0)
+                .show(ui, |ui| {
+                    // Compact pane header bar for selecting right-pane tab, swapping, or closing split
+                    ui.horizontal(|ui| {
+                        let indicator_color = if right_focused {
+                            Color32::from_rgb(90, 155, 230)
+                        } else {
+                            ui.visuals().weak_text_color()
+                        };
+                        ui.label(
+                            RichText::new("Right View:")
+                                .size(11.5)
+                                .strong()
+                                .color(indicator_color),
+                        );
+                        let current_label = format!(
+                            "{}{}",
+                            if tab_titles[right_idx].2 { "● " } else { "" },
+                            tab_titles[right_idx].1
+                        );
+                        egui::ComboBox::from_id_salt("split_right_tab_selector")
+                            .selected_text(RichText::new(current_label).size(12.0))
+                            .show_ui(ui, |ui| {
+                                for (idx, title, dirty) in &tab_titles {
+                                    let label =
+                                        format!("{}{}", if *dirty { "● " } else { "" }, title);
+                                    if ui.selectable_label(*idx == right_idx, label).clicked() {
+                                        select_right_tab = Some(*idx);
+                                    }
+                                }
+                            });
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Close Split View (Ctrl+\\)")
+                                .clicked()
+                            {
+                                do_close_split = true;
+                            }
+                            if ui
+                                .small_button("⇄")
+                                .on_hover_text("Swap Left and Right Views")
+                                .clicked()
+                            {
+                                do_swap = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    let doc = &mut self.documents[right_idx];
+                    show_editor(
+                        "right",
+                        doc,
+                        &mut self.highlighter,
+                        dark_mode,
+                        word_wrap,
+                        show_line_numbers,
+                        font_size,
+                        right_matches,
+                        right_active_match,
+                        &mut self.pending_right_cursor,
+                        ui,
+                    )
+                })
+                .inner;
+
+            if right_res.interacted {
+                self.active_pane = EditorPane::Right;
+            }
+            if right_res.text_changed {
+                self.documents[right_idx].is_dirty = true;
+                self.mark_session_dirty();
+                if self.find_state.open {
+                    self.refresh_search();
+                }
+            }
+            if let Some(new_right) = select_right_tab {
+                self.split_tab = Some(new_right);
+                self.active_pane = EditorPane::Right;
+                self.refresh_search();
+            }
+            if do_swap {
+                self.swap_split_panes();
+            }
+            if do_close_split {
+                self.toggle_split_view();
+            }
+        }
+
+        // 9. Central (Primary / Left) Code Editor + Line Number Gutter
+        let left_focused = !self.settings.split_view || self.active_pane == EditorPane::Left;
+        let left_matches: &[_] = if left_focused { &matches } else { &[] };
+        let left_active_match = if left_focused { active_match } else { None };
+
         let editor_res = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
             .show(ui, |ui| {
                 let doc = &mut self.documents[self.active_tab];
                 show_editor(
+                    "left",
                     doc,
                     &mut self.highlighter,
                     dark_mode,
                     word_wrap,
                     show_line_numbers,
                     font_size,
-                    &matches,
-                    active_match,
-                    &mut self.pending_cursor_select,
+                    left_matches,
+                    left_active_match,
+                    &mut self.pending_left_cursor,
                     ui,
                 )
             })
             .inner;
 
+        if editor_res.interacted {
+            self.active_pane = EditorPane::Left;
+        }
         if editor_res.text_changed {
             self.documents[self.active_tab].is_dirty = true;
             self.mark_session_dirty();
@@ -942,7 +1507,27 @@ impl eframe::App for RustpadApp {
             }
         }
 
-        // 6. Dialog Modals
+        // 10. Floating Dialogs / Palettes
+        if let Some(qs_action) = show_quick_switcher(
+            &mut self.quick_switcher,
+            &self.documents,
+            self.settings.workspace_root.as_deref(),
+            &self.sidebar.flat_files,
+            self.settings.dark_mode,
+            &ctx,
+        ) {
+            match qs_action {
+                QuickSwitchAction::SelectTab(idx) => {
+                    if idx < self.documents.len() {
+                        self.active_tab = idx;
+                        self.active_pane = EditorPane::Left;
+                        self.refresh_search();
+                        self.mark_session_dirty();
+                    }
+                }
+                QuickSwitchAction::OpenFile(path) => self.open_path(path),
+            }
+        }
         self.show_goto_line_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
 
@@ -955,6 +1540,28 @@ impl eframe::App for RustpadApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Notepad++-style guarantee: never lose open scratchpads or unsaved edits on exit.
         self.save_session_now();
+    }
+}
+
+fn remap_index_after_move(idx: usize, from: usize, to: usize) -> usize {
+    if idx == from {
+        to
+    } else if from < to && idx > from && idx <= to {
+        idx - 1
+    } else if to < from && idx >= to && idx < from {
+        idx + 1
+    } else {
+        idx
+    }
+}
+
+fn remap_index_after_remove(idx: usize, removed: usize, new_len: usize) -> usize {
+    if idx >= new_len {
+        new_len.saturating_sub(1)
+    } else if removed < idx {
+        idx.saturating_sub(1)
+    } else {
+        idx
     }
 }
 
@@ -1027,5 +1634,55 @@ mod tests {
         app.active_doc_mut().cursor_char_index = 8; // inside "second"
         app.duplicate_current_line();
         assert_eq!(app.active_doc().content, "first\nsecond\nsecond\nthird");
+    }
+
+    #[test]
+    fn move_tab_reorders_and_preserves_active_and_split_indices() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::with_root(dir.path().join("session"));
+        let mut app = RustpadApp::new(vec![], store);
+        app.new_tab();
+        app.new_tab();
+        // Tabs: [new 1, new 2, new 3], active = 2 (new 3)
+        app.open_tab_in_split(0); // split = 0 (new 1)
+        assert_eq!(app.documents[app.active_tab].title, "new 3");
+        assert_eq!(app.documents[app.split_tab.unwrap()].title, "new 1");
+
+        // Drag "new 3" (index 2) to index 0
+        app.move_tab(2, 0);
+        let titles: Vec<&str> = app.documents.iter().map(|d| d.title.as_str()).collect();
+        assert_eq!(titles, vec!["new 3", "new 1", "new 2"]);
+        assert_eq!(app.active_tab, 0);
+        assert_eq!(app.split_tab, Some(1));
+    }
+
+    #[test]
+    fn workspace_note_creation_and_multi_search_jump_work() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("notes_ws");
+        fs::create_dir(&ws).unwrap();
+        let store = SessionStore::with_root(dir.path().join("session"));
+
+        let mut app = RustpadApp::new(vec![], store);
+        app.set_workspace_folder(ws.clone());
+        assert!(app.settings.show_sidebar);
+
+        let note_path = ws.join("ideas.md");
+        app.create_note_in_folder(note_path.clone());
+        assert!(note_path.exists());
+        assert_eq!(app.active_doc().language, "Markdown");
+
+        app.active_doc_mut().content = "# Ideas\n- Build split view\n".to_owned();
+        app.search_results.scope = MultiSearchScope::OpenTabs;
+        app.search_results.options.query = "split view".to_owned();
+        app.run_multi_search();
+
+        let report = app.search_results.report.clone().unwrap();
+        assert_eq!(report.hits.len(), 1);
+        app.open_search_hit(report.hits[0].clone());
+        assert_eq!(
+            app.pending_left_cursor,
+            Some((report.hits[0].char_start, report.hits[0].char_end))
+        );
     }
 }

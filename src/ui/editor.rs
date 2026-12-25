@@ -7,10 +7,12 @@ use crate::syntax::SyntaxHighlighter;
 
 pub struct EditorRenderResult {
     pub text_changed: bool,
+    pub interacted: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_editor(
+    pane_id: &'static str,
     doc: &mut Document,
     highlighter: &mut SyntaxHighlighter,
     dark_mode: bool,
@@ -22,9 +24,9 @@ pub fn show_editor(
     pending_cursor_select: &mut Option<(usize, usize)>,
     ui: &mut Ui,
 ) -> EditorRenderResult {
-    let edit_id = ui.make_persistent_id(("rustpad_editor", doc.id));
+    let edit_id = ui.make_persistent_id(("rustpad_editor", pane_id, doc.id));
 
-    // Apply any pending programmatic cursor/selection jump (from Find or Go to Line).
+    // Apply any pending programmatic cursor/selection jump (from Find, Search Results, or Go to Line).
     let mut scroll_to_cursor = false;
     if let Some((start_char, end_char)) = pending_cursor_select.take() {
         let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
@@ -80,6 +82,7 @@ pub fn show_editor(
     let language = doc.language.clone();
 
     let mut text_changed = false;
+    let mut interacted = false;
 
     let scroll_area = if word_wrap {
         egui::ScrollArea::vertical()
@@ -88,16 +91,16 @@ pub fn show_editor(
     };
 
     scroll_area
-        .id_salt(("rustpad_editor_scroll", doc.id))
+        .id_salt(("rustpad_editor_scroll", pane_id, doc.id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let viewport_clip = ui.clip_rect();
-            let editor_min_width = (available_width - gutter_width - 12.0).max(200.0);
+            let editor_min_width = (available_width - gutter_width - 12.0).max(160.0);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
-                // Reserve gutter strip on the left; we paint aligned line numbers after TextEdit lays out the galley.
+                // Reserve gutter strip on the left; paint aligned line numbers after TextEdit lays out the galley.
                 let gutter_left_x = ui.cursor().min.x;
                 if show_line_numbers {
                     ui.add_space(gutter_width);
@@ -141,6 +144,9 @@ pub fn show_editor(
                 if output.response.changed() {
                     text_changed = true;
                 }
+                if output.response.clicked() || output.response.gained_focus() || text_changed {
+                    interacted = true;
+                }
 
                 // Track live cursor & selection state for the status bar.
                 if let Some(range) = output.cursor_range {
@@ -172,7 +178,12 @@ pub fn show_editor(
                     let editor_rect = output.response.rect;
                     let gutter_rect = Rect::from_min_max(
                         Pos2::new(gutter_left_x, editor_rect.top()),
-                        Pos2::new(gutter_left_x + gutter_width, editor_rect.bottom().max(editor_rect.top() + available_height)),
+                        Pos2::new(
+                            gutter_left_x + gutter_width,
+                            editor_rect
+                                .bottom()
+                                .max(editor_rect.top() + available_height),
+                        ),
                     );
 
                     let painter = ui.painter();
@@ -185,7 +196,8 @@ pub fn show_editor(
                         Stroke::new(1.0, gutter_border),
                     );
 
-                    let (active_line, _) = char_index_to_line_col(&doc.content, doc.cursor_char_index);
+                    let (active_line, _) =
+                        char_index_to_line_col(&doc.content, doc.cursor_char_index);
                     let gutter_font = FontId::monospace((font_size * 0.92).max(10.0));
                     let clip_min_y = viewport_clip.top() - font_size * 2.0;
                     let clip_max_y = viewport_clip.bottom() + font_size * 2.0;
@@ -197,7 +209,9 @@ pub fn show_editor(
                         let row_y = output.galley_pos.y + placed_row.pos.y;
                         let row_h = placed_row.rect().height().max(font_size);
 
-                        if is_first_row_of_line && row_y + row_h >= clip_min_y && row_y <= clip_max_y
+                        if is_first_row_of_line
+                            && row_y + row_h >= clip_min_y
+                            && row_y <= clip_max_y
                         {
                             let is_active = logical_line == active_line;
                             if is_active {
@@ -208,10 +222,8 @@ pub fn show_editor(
                                 painter.rect_filled(hi_rect, 0.0, gutter_active_bg);
                             }
 
-                            let text_pos = Pos2::new(
-                                gutter_rect.right() - 8.0,
-                                row_y + row_h * 0.5,
-                            );
+                            let text_pos =
+                                Pos2::new(gutter_rect.right() - 8.0, row_y + row_h * 0.5);
                             painter.text(
                                 text_pos,
                                 Align2::RIGHT_CENTER,
@@ -236,5 +248,8 @@ pub fn show_editor(
             });
         });
 
-    EditorRenderResult { text_changed }
+    EditorRenderResult {
+        text_changed,
+        interacted,
+    }
 }
