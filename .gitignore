@@ -3,3 +3,7 @@ Cargo.lock
 *.swp
 *.swo
 .DS_Store
+plugins/dist/
+plugins/*/target/
+plugins/*/Cargo.lock
+*.key

@@ -1,0 +1,52 @@
+id = "io.notepadrs.text-tools"
+name = "Text Tools"
+version = "0.1.0"
+description = "Sort lines, deduplicate, strip blank lines, change case, and inspect text stats inside a sandboxed WASM module."
+author = "NotepadRS"
+wasm = "plugin.wasm"
+capabilities = [
+    "document:read_active",
+    "document:edit_active",
+    "selection:read",
+    "selection:replace",
+    "ui:status_notice",
+]
+
+[limits]
+max_memory_mb = 16
+max_fuel = 20000000
+
+[[commands]]
+id = "sort_asc"
+title = "Sort Lines (A -> Z)"
+export = "cmd_sort_asc"
+
+[[commands]]
+id = "sort_desc"
+title = "Sort Lines (Z -> A)"
+export = "cmd_sort_desc"
+
+[[commands]]
+id = "dedupe_lines"
+title = "Deduplicate Lines"
+export = "cmd_dedupe_lines"
+
+[[commands]]
+id = "remove_blank_lines"
+title = "Remove Blank Lines"
+export = "cmd_remove_blank_lines"
+
+[[commands]]
+id = "uppercase"
+title = "Convert to UPPERCASE"
+export = "cmd_uppercase"
+
+[[commands]]
+id = "lowercase"
+title = "Convert to lowercase"
+export = "cmd_lowercase"
+
+[[commands]]
+id = "word_stats"
+title = "Show Word & Line Stats"
+export = "cmd_word_stats"

@@ -2,6 +2,7 @@ pub mod editor;
 pub mod find_bar;
 pub mod markdown_preview;
 pub mod menu_bar;
+pub mod plugin_manager;
 pub mod quick_switcher;
 pub mod search_results;
 pub mod sidebar;
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
 
 use crate::document::{char_to_byte_index, line_to_char_index, Document, LineEnding, TextEncoding};
+use crate::plugins::manager::PluginManager;
+use crate::plugins::runtime::{OutputTarget, PluginInput};
 use crate::search::{
     find_all, next_match_index, replace_all, replace_match, search_in_files, search_open_tabs,
     FileSearchHit, FindInFilesOptions, SearchTarget,
@@ -28,6 +31,7 @@ use markdown_preview::{
     show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
 };
 use menu_bar::{show_menu_bar, MenuAction};
+use plugin_manager::{show_plugin_manager, PluginManagerAction};
 use quick_switcher::{show_quick_switcher, QuickSwitchAction, QuickSwitcherState};
 use search_results::{
     show_search_results_panel, MultiSearchScope, SearchResultsAction, SearchResultsState,
@@ -64,6 +68,8 @@ pub struct NotepadRsApp {
     pub sidebar: SidebarState,
     pub quick_switcher: QuickSwitcherState,
     pub tab_drag: TabDragState,
+    pub plugin_manager: PluginManager,
+    pub plugin_manager_open: bool,
 
     session_dirty: bool,
     last_change_at: Option<Instant>,
@@ -81,6 +87,20 @@ pub struct NotepadRsApp {
 impl NotepadRsApp {
     /// Initializes the app, restoring any previous Notepad++-style session and opening CLI files.
     pub fn new(initial_files: Vec<PathBuf>, session_store: SessionStore) -> Self {
+        let plugin_root = session_store.root_dir().to_path_buf();
+        Self::with_plugin_manager(
+            initial_files,
+            session_store,
+            PluginManager::with_root(plugin_root, false),
+        )
+    }
+
+    /// Initializes the app with an explicit `PluginManager` (e.g. supporting `--safe-mode`).
+    pub fn with_plugin_manager(
+        initial_files: Vec<PathBuf>,
+        session_store: SessionStore,
+        plugin_manager: PluginManager,
+    ) -> Self {
         let highlighter = SyntaxHighlighter::new();
 
         let (documents, active_tab, next_tab_id, next_untitled_number, settings) =
@@ -129,6 +149,8 @@ impl NotepadRsApp {
             sidebar,
             quick_switcher: QuickSwitcherState::default(),
             tab_drag: TabDragState::default(),
+            plugin_manager,
+            plugin_manager_open: false,
             session_dirty: false,
             last_change_at: None,
             pending_left_cursor: None,
@@ -151,6 +173,57 @@ impl NotepadRsApp {
         }
 
         app
+    }
+
+    /// Executes a command exported by a verified, approved WASM plugin inside the sandbox.
+    pub fn run_plugin_command(&mut self, plugin_id: &str, command_id: &str) {
+        let focused = self.focused_doc_idx();
+        let selection_range = self.documents[focused].selection_char_range;
+        let selection_text = self.selected_text_in_active_doc();
+        let input = PluginInput {
+            document_text: self.documents[focused].content.clone(),
+            selection_text,
+        };
+
+        match self
+            .plugin_manager
+            .run_command(plugin_id, command_id, &input)
+        {
+            Ok(out) => {
+                if let Some((target, new_text)) = out.replacement {
+                    let doc = &mut self.documents[focused];
+                    match target {
+                        OutputTarget::ReplaceSelection => {
+                            if let Some((start_char, end_char)) = selection_range {
+                                let b_start = char_to_byte_index(&doc.content, start_char);
+                                let b_end = char_to_byte_index(&doc.content, end_char);
+                                doc.content.replace_range(b_start..b_end, &new_text);
+                                let new_end = start_char + new_text.chars().count();
+                                self.set_pending_cursor_for_focused_pane((start_char, new_end));
+                            } else {
+                                doc.content = new_text;
+                            }
+                        }
+                        OutputTarget::ReplaceDocument => {
+                            doc.content = new_text;
+                        }
+                    }
+                    self.documents[focused].is_dirty = true;
+                    self.mark_session_dirty();
+                    if self.find_state.open {
+                        self.refresh_search();
+                    }
+                }
+                if let Some(msg) = out.notice {
+                    self.set_notice(msg);
+                } else {
+                    self.set_notice(format!("Plugin `{plugin_id}` finished"));
+                }
+            }
+            Err(err) => {
+                self.set_notice(format!("Plugin error: {err}"));
+            }
+        }
     }
 
     /// Returns the index of the document currently focused (Left or Right split pane).
@@ -841,6 +914,9 @@ impl NotepadRsApp {
             if i.consume_key(cmd_shift, Key::M) {
                 actions.push(MenuAction::ToggleMarkdownPreview);
             }
+            if i.consume_key(cmd_shift, Key::X) {
+                actions.push(MenuAction::OpenPluginManager);
+            }
             if i.consume_key(cmd, Key::G) {
                 actions.push(MenuAction::OpenGotoLine);
             }
@@ -889,6 +965,8 @@ impl NotepadRsApp {
         if escape_pressed {
             if self.quick_switcher.open {
                 self.quick_switcher.open = false;
+            } else if self.plugin_manager_open {
+                self.plugin_manager_open = false;
             } else if self.goto_line_open {
                 self.goto_line_open = false;
             } else if self.close_confirm_tab.is_some() {
@@ -979,6 +1057,19 @@ impl NotepadRsApp {
             MenuAction::SetLineEnding(le) => self.set_line_ending(le),
             MenuAction::SetEncoding(enc) => self.set_encoding(enc),
             MenuAction::SetLanguage(lang) => self.set_language(lang),
+            MenuAction::OpenPluginManager => {
+                self.plugin_manager.reload();
+                self.plugin_manager_open = true;
+            }
+            MenuAction::ReloadPlugins => {
+                self.plugin_manager.reload();
+                let count = self.plugin_manager.plugins.len();
+                self.set_notice(format!("Verified {count} plugin(s)"));
+            }
+            MenuAction::RunPluginCommand {
+                plugin_id,
+                command_id,
+            } => self.run_plugin_command(&plugin_id, &command_id),
         }
     }
 
@@ -1526,6 +1617,47 @@ impl eframe::App for NotepadRsApp {
                     }
                 }
                 QuickSwitchAction::OpenFile(path) => self.open_path(path),
+            }
+        }
+        if let Some(pm_action) = show_plugin_manager(
+            &mut self.plugin_manager_open,
+            &self.plugin_manager,
+            self.settings.dark_mode,
+            &ctx,
+        ) {
+            match pm_action {
+                PluginManagerAction::InstallFolderDialog => {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        match self.plugin_manager.install_from_folder(&dir) {
+                            Ok(id) => self.set_notice(format!(
+                                "Installed `{id}` (review capabilities & click Approve)"
+                            )),
+                            Err(err) => self.set_notice(format!("Install blocked: {err}")),
+                        }
+                    }
+                }
+                PluginManagerAction::Reload => {
+                    self.plugin_manager.reload();
+                    self.set_notice("Reloaded & verified plugins");
+                }
+                PluginManagerAction::SetDeveloperMode(enabled) => {
+                    self.plugin_manager.set_developer_mode(enabled);
+                }
+                PluginManagerAction::Approve(id) => match self.plugin_manager.approve_plugin(&id) {
+                    Ok(()) => self.set_notice(format!("Approved & pinned `{id}`")),
+                    Err(err) => self.set_notice(format!("Approval failed: {err}")),
+                },
+                PluginManagerAction::SetEnabled { plugin_id, enabled } => {
+                    let _ = self.plugin_manager.set_enabled(&plugin_id, enabled);
+                }
+                PluginManagerAction::Revoke(id) => {
+                    let _ = self.plugin_manager.revoke_plugin(&id);
+                    self.set_notice(format!("Revoked trust for `{id}`"));
+                }
+                PluginManagerAction::RunCommand {
+                    plugin_id,
+                    command_id,
+                } => self.run_plugin_command(&plugin_id, &command_id),
             }
         }
         self.show_goto_line_modal(&ctx);

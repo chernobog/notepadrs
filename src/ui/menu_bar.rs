@@ -37,6 +37,12 @@ pub enum MenuAction {
     SetLineEnding(LineEnding),
     SetEncoding(TextEncoding),
     SetLanguage(String),
+    OpenPluginManager,
+    ReloadPlugins,
+    RunPluginCommand {
+        plugin_id: String,
+        command_id: String,
+    },
 }
 
 pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> {
@@ -279,6 +285,50 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                         }
                     }
                 });
+        });
+
+        let plugins_label = if app.plugin_manager.safe_mode {
+            "Plugins (Safe Mode)"
+        } else {
+            "Plugins"
+        };
+        ui.menu_button(plugins_label, |ui| {
+            if ui
+                .add(egui::Button::new("Plugin Manager...").shortcut_text("Ctrl+Shift+X"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenPluginManager);
+                ui.close();
+            }
+            if ui.button("Reload & Verify Plugins").clicked() {
+                action = Some(MenuAction::ReloadPlugins);
+                ui.close();
+            }
+
+            if !app.plugin_manager.safe_mode {
+                let trusted: Vec<_> = app
+                    .plugin_manager
+                    .plugins
+                    .iter()
+                    .filter(|p| p.trust.can_execute())
+                    .collect();
+                if !trusted.is_empty() {
+                    ui.separator();
+                    for plugin in trusted {
+                        ui.menu_button(&plugin.manifest.name, |ui| {
+                            for cmd in &plugin.manifest.commands {
+                                if ui.button(&cmd.title).clicked() {
+                                    action = Some(MenuAction::RunPluginCommand {
+                                        plugin_id: plugin.manifest.id.clone(),
+                                        command_id: cmd.id.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                }
+            }
         });
     });
 

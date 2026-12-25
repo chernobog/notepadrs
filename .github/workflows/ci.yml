@@ -19,6 +19,17 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  wasm-plugins:
+    name: Build Starter WASM Plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build starter WASM plugins
+        run: bash plugins/build_plugins.sh
+
   check-test-build:
     name: Build & Test (${{ matrix.os }})
     strategy:

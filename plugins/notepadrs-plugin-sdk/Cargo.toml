@@ -1,0 +1,6 @@
+[package]
+name = "notepadrs-plugin-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal zero-dependency SDK for writing sandboxed WebAssembly plugins for NotepadRS"
+license = "MIT OR Apache-2.0"

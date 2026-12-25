@@ -1,6 +1,6 @@
 # NotepadRS
 
-A fast, lightweight, cross-platform evolution of **Notepad++** written in pure Rust with [`egui`](https://github.com/emilk/egui) / `eframe`, [`syntect`](https://github.com/trishume/syntect), and [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark).
+A fast, lightweight, cross-platform evolution of **Notepad++** written in pure Rust with [`egui`](https://github.com/emilk/egui) / `eframe`, [`syntect`](https://github.com/trishume/syntect), [`pulldown-cmark`](https://github.com/pulldown-cmark/pulldown-cmark), and a hardened [`wasmi`](https://github.com/wasmi-labs/wasmi) WebAssembly plugin sandbox.
 
 ## Features
 
@@ -12,6 +12,11 @@ A fast, lightweight, cross-platform evolution of **Notepad++** written in pure R
 - **Find & Replace + Find in Open Tabs / Find in Files**:
   - Single-file Find/Replace bar (`Ctrl+F` / `Ctrl+H`) with case sensitivity, whole-word matching, regular expressions (including capture-group replacement like `$1`), wrap-around navigation, and in-editor match highlighting.
   - Dockable bottom **Search Results** panel (`Ctrl+Shift+F`) for searching across all open tabs or recursively across a folder with wildcard filename filters (`*.rs, *.md`), binary/build-dir skipping, and clickable highlighted line previews.
+- **Secure Sandboxed WASM Plugin System (`Ctrl+Shift+X`)**:
+  - **Zero-trust WebAssembly sandbox (`wasmi`)**: Plugins run in a pure-Rust interpreter with no JIT/RWX memory, zero WASI/filesystem/network/process imports, CPU fuel metering, and strict linear memory ceilings.
+  - **Supply-chain hardening**: Every plugin is verified with **SHA-256** + strict **Ed25519** signatures binding `(id, version, wasm_sha256, capabilities)`, pinned in `plugins.lock.json`, and re-verified on disk before every execution (TOCTOU protection).
+  - **Anti-privilege-escalation**: Binary swaps, signer key changes, or newly requested capabilities block execution until explicitly reviewed and re-approved in the Plugin Manager.
+  - **Safe Mode**: Launch with `--safe-mode` to disable all plugin execution.
 - **Syntax Highlighting & Pixel-Aligned Line Numbers**: Built-in `syntect` highlighting with automatic extension/shebang detection, frame-level `LayoutJob` caching, word wrap, and a dynamic gutter that stays aligned even on wrapped lines.
 - **Classic Status Bar**: Displays quick Sidebar/Split/Preview toggles, clickable Language/EOL/Encoding/Zoom indicators, plus live `length`, `lines`, `words`, and `Ln / Col / Sel`.
 
@@ -29,6 +34,7 @@ A fast, lightweight, cross-platform evolution of **Notepad++** written in pure R
 | `Ctrl+B` / `Cmd+B` | Toggle Notes Sidebar |
 | `Ctrl+\` / `Cmd+\` | Toggle Split View |
 | `Ctrl+Shift+M` / `Cmd+Shift+M` | Toggle Live Markdown Preview |
+| `Ctrl+Shift+X` / `Cmd+Shift+X` | Open Plugin Manager |
 | `Ctrl+F` / `Cmd+F` | Find in current file |
 | `Ctrl+H` / `Cmd+H` | Find & Replace |
 | `Ctrl+Shift+F` / `Cmd+Shift+F` | Find in All Open Tabs / Find in Files |
@@ -48,10 +54,35 @@ cargo run --release
 # Open specific files or a notes folder directly from the command line
 cargo run --release -- ~/notes README.md
 
+# Launch with all plugins disabled
+cargo run --release -- --safe-mode
+
 # Run tests and lints
 cargo test --all-targets
 cargo clippy --all-targets -- -D warnings
 ```
+
+## Building & Signing WASM Plugins
+
+Two starter plugins live under `plugins/` (`text-tools` and `json-base64-tools`), built on the zero-dependency `plugins/notepadrs-plugin-sdk` crate:
+
+```bash
+# 1. Install the WebAssembly target once
+rustup target add wasm32-unknown-unknown
+
+# 2. Build both starter plugins into plugins/dist/
+bash plugins/build_plugins.sh
+
+# 3. Generate an Ed25519 signing keypair and sign each plugin
+cargo run --bin notepadrs-plugin-sign -- keygen author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools author.key
+
+# 4. Verify signatures
+cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
+```
+
+Then open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) and click **Install Plugin Folder...** to review capabilities and approve the plugin.
 
 ## Project Structure
 
@@ -59,14 +90,11 @@ cargo clippy --all-targets -- -D warnings
 - `src/session.rs` — Atomic Notepad++-style session & scratchpad backup persistence
 - `src/search.rs` — Single-file Find/Replace, Find in Open Tabs, and recursive Find in Files engine
 - `src/syntax.rs` — `syntect` syntax highlighter with memoized `LayoutJob` caching and search overlays
-- `src/ui/` — `egui`/`eframe` desktop UI:
-  - `mod.rs` — Main application state, Split View orchestration, shortcuts, and modals
-  - `menu_bar.rs` — Top menu bar
-  - `tab_bar.rs` — Multi-tab bar with draggable reordering and Split View context actions
-  - `editor.rs` — Multi-pane code editor with pixel-aligned line-number gutter
-  - `find_bar.rs` — Dockable Find/Replace bar
-  - `search_results.rs` — Bottom Search Results panel for multi-tab and directory search
-  - `sidebar.rs` — Notes & Folder Explorer sidebar
-  - `quick_switcher.rs` — Fuzzy `Ctrl+P` Quick Switcher palette
-  - `markdown_preview.rs` — Live GFM Markdown preview with interactive task checkboxes
-  - `status_bar.rs` — Classic Notepad++-style status bar
+- `src/plugins/` — Hardened WASM plugin system:
+  - `manifest.rs` — `plugin.toml` schema, capability definitions, and host resource ceilings
+  - `security.rs` — SHA-256 hashing, strict Ed25519 signing/verification, and `plugins.lock.json` policy
+  - `runtime.rs` — `wasmi` sandbox host ABI with fuel metering, memory limits, and import filtering
+  - `manager.rs` — Discovery, install, lockfile pinning, TOCTOU re-verification, and Safe Mode
+- `src/bin/notepadrs-plugin-sign.rs` — CLI tool for Ed25519 keygen, plugin signing, and verification
+- `plugins/` — Zero-dependency `notepadrs-plugin-sdk` and starter WASM plugins (`text-tools`, `json-base64-tools`)
+- `src/ui/` — `egui`/`eframe` desktop UI (menu bar, tab bar, editor + gutter, Find/Replace, Search Results, Notes Sidebar, Quick Switcher, Markdown Preview, Plugin Manager, status bar)
