@@ -13,6 +13,30 @@ use crate::fs_util::{
 const MAX_SESSION_JSON_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_BACKUP_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Font family choice for the code/note editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EditorFontFamily {
+    #[default]
+    Monospace,
+    Proportional,
+}
+
+impl EditorFontFamily {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Monospace => "Monospace",
+            Self::Proportional => "Proportional",
+        }
+    }
+
+    pub fn to_egui(self) -> egui::FontFamily {
+        match self {
+            Self::Monospace => egui::FontFamily::Monospace,
+            Self::Proportional => egui::FontFamily::Proportional,
+        }
+    }
+}
+
 /// Persisted UI preferences saved alongside open tabs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,6 +49,10 @@ pub struct AppSettings {
     pub workspace_root: Option<PathBuf>,
     pub split_view: bool,
     pub markdown_preview: bool,
+    pub tab_width: usize,
+    pub insert_spaces: bool,
+    pub syntax_theme: String,
+    pub font_family: EditorFontFamily,
 }
 
 impl Default for AppSettings {
@@ -38,6 +66,10 @@ impl Default for AppSettings {
             workspace_root: None,
             split_view: false,
             markdown_preview: false,
+            tab_width: 4,
+            insert_spaces: true,
+            syntax_theme: "Auto".to_owned(),
+            font_family: EditorFontFamily::Monospace,
         }
     }
 }
@@ -54,6 +86,8 @@ pub struct SessionTab {
     pub encoding: TextEncoding,
     pub language: String,
     pub cursor_char_index: usize,
+    #[serde(default)]
+    pub bookmarks: Vec<usize>,
 }
 
 /// Full persisted Notepad++-style session snapshot.
@@ -145,6 +179,7 @@ impl SessionStore {
                 encoding: doc.encoding,
                 language: doc.language.clone(),
                 cursor_char_index: doc.cursor_char_index,
+                bookmarks: doc.bookmarks.iter().copied().collect(),
             });
         }
 
@@ -205,27 +240,24 @@ impl SessionStore {
                 continue;
             };
 
-            let char_len = content.chars().count();
             let disk_fingerprint = tab
                 .path
                 .as_deref()
                 .and_then(crate::document::DiskFingerprint::read);
-            documents.push(Document {
-                id: tab.id,
-                title: tab.title,
-                path: tab.path,
+            let bookmarks = tab.bookmarks.into_iter().filter(|&l| l >= 1).collect();
+            documents.push(Document::from_restored(
+                tab.id,
+                tab.title,
+                tab.path,
                 content,
-                is_dirty: tab.is_dirty,
-                line_ending: tab.line_ending,
-                encoding: tab.encoding,
-                language: tab.language,
-                cursor_char_index: tab.cursor_char_index.min(char_len),
-                selection_char_range: None,
-                revision: 0,
-                undo: crate::document::UndoHistory::default(),
+                tab.is_dirty,
+                tab.line_ending,
+                tab.encoding,
+                tab.language,
+                tab.cursor_char_index,
                 disk_fingerprint,
-                externally_modified: false,
-            });
+                bookmarks,
+            ));
         }
 
         if documents.is_empty() {

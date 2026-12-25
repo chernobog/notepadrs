@@ -29,6 +29,13 @@ pub enum MenuAction {
     OpenQuickSwitcher,
     OpenCommandPalette,
     OpenGotoLine,
+    OpenPreferences,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
+    CopyBookmarkedLines,
+    DeleteBookmarkedLines,
+    ClearBookmarks,
     ToggleSidebar,
     ToggleSplitView,
     ToggleMarkdownPreview,
@@ -166,6 +173,14 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                     }
                 }
             });
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Preferences...").shortcut_text("Ctrl+,"))
+                .clicked()
+            {
+                action = Some(MenuAction::OpenPreferences);
+                ui.close();
+            }
         });
 
         ui.menu_button("Search", |ui| {
@@ -232,6 +247,59 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 action = Some(MenuAction::OpenGotoLine);
                 ui.close();
             }
+            ui.separator();
+            let bm_count = app.active_doc().bookmarks.len();
+            ui.menu_button(format!("Bookmarks ({bm_count})"), |ui| {
+                if ui
+                    .add(egui::Button::new("Toggle Bookmark").shortcut_text("Ctrl+F2"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::ToggleBookmark);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        bm_count > 0,
+                        egui::Button::new("Next Bookmark").shortcut_text("F2"),
+                    )
+                    .clicked()
+                {
+                    action = Some(MenuAction::NextBookmark);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        bm_count > 0,
+                        egui::Button::new("Previous Bookmark").shortcut_text("Shift+F2"),
+                    )
+                    .clicked()
+                {
+                    action = Some(MenuAction::PrevBookmark);
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(bm_count > 0, egui::Button::new("Copy Bookmarked Lines"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::CopyBookmarkedLines);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(bm_count > 0, egui::Button::new("Delete Bookmarked Lines"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::DeleteBookmarkedLines);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(bm_count > 0, egui::Button::new("Clear All Bookmarks"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::ClearBookmarks);
+                    ui.close();
+                }
+            });
         });
 
         ui.menu_button("View", |ui| {

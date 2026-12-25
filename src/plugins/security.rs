@@ -83,6 +83,39 @@ impl TrustStatus {
     }
 }
 
+/// Side-by-side comparison between previously pinned capabilities and a candidate version's
+/// requested capabilities (used during plugin upgrade review and Signed Registry browsing).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CapabilityDiff {
+    pub added: Vec<PluginCapability>,
+    pub removed: Vec<PluginCapability>,
+    pub unchanged: Vec<PluginCapability>,
+}
+
+impl CapabilityDiff {
+    pub fn compute(
+        pinned: &BTreeSet<PluginCapability>,
+        candidate: &BTreeSet<PluginCapability>,
+    ) -> Self {
+        let added = candidate.difference(pinned).copied().collect();
+        let removed = pinned.difference(candidate).copied().collect();
+        let unchanged = pinned.intersection(candidate).copied().collect();
+        Self {
+            added,
+            removed,
+            unchanged,
+        }
+    }
+
+    pub fn has_changes(&self) -> bool {
+        !self.added.is_empty() || !self.removed.is_empty()
+    }
+
+    pub fn has_escalation(&self) -> bool {
+        !self.added.is_empty()
+    }
+}
+
 /// Generated Ed25519 keypair encoded as hex strings.
 #[derive(Debug, Clone)]
 pub struct GeneratedKeypair {
@@ -531,5 +564,48 @@ mod tests {
             evaluate_trust(&m_key, &v_key, &lockfile),
             TrustStatus::SignerChanged { .. }
         ));
+    }
+
+    #[test]
+    fn capability_diff_partitions_added_removed_and_unchanged() {
+        let pinned: BTreeSet<PluginCapability> = [
+            PluginCapability::DocumentReadActive,
+            PluginCapability::SelectionRead,
+            PluginCapability::UiStatusNotice,
+        ]
+        .into_iter()
+        .collect();
+        let candidate: BTreeSet<PluginCapability> = [
+            PluginCapability::DocumentReadActive,
+            PluginCapability::DocumentEditActive,
+            PluginCapability::UiDiagnostics,
+            PluginCapability::UiStatusNotice,
+        ]
+        .into_iter()
+        .collect();
+
+        let diff = CapabilityDiff::compute(&pinned, &candidate);
+        assert!(diff.has_changes());
+        assert!(diff.has_escalation());
+        assert_eq!(
+            diff.added,
+            vec![
+                PluginCapability::DocumentEditActive,
+                PluginCapability::UiDiagnostics,
+            ]
+        );
+        assert_eq!(diff.removed, vec![PluginCapability::SelectionRead]);
+        assert_eq!(
+            diff.unchanged,
+            vec![
+                PluginCapability::DocumentReadActive,
+                PluginCapability::UiStatusNotice,
+            ]
+        );
+
+        let same = CapabilityDiff::compute(&pinned, &pinned);
+        assert!(!same.has_changes());
+        assert!(!same.has_escalation());
+        assert_eq!(same.unchanged.len(), 3);
     }
 }

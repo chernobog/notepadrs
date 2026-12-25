@@ -52,6 +52,8 @@ jobs:
           cargo clippy --manifest-path plugins/notepadrs-plugin-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --manifest-path plugins/text-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --manifest-path plugins/json-base64-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path plugins/hash-uuid-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path plugins/markdown-csv-tools/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
       - name: Build starter WASM plugins
         run: bash plugins/build_plugins.sh
       - name: Sign & verify starter plugins and sample registry
@@ -60,10 +62,10 @@ jobs:
           TMP_REG=$(mktemp /tmp/ci_registry_XXXXXX.json)
           rm -f "$TMP_KEY"
           PUB_KEY=$(cargo run --bin notepadrs-plugin-sign -- keygen "$TMP_KEY" | awk '/Public key:/ {print $3}')
-          cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools "$TMP_KEY"
-          cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
-          cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools "$TMP_KEY"
-          cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/json-base64-tools
+          for p in text-tools json-base64-tools hash-uuid-tools markdown-csv-tools; do
+            cargo run --bin notepadrs-plugin-sign -- sign "plugins/dist/$p" "$TMP_KEY"
+            cargo run --bin notepadrs-plugin-sign -- verify "plugins/dist/$p"
+          done
           NOW=$(date +%s)
           EXP=$((NOW + 86400))
           cat > "$TMP_REG" <<EOF

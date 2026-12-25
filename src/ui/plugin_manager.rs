@@ -1,8 +1,12 @@
+use std::collections::BTreeSet;
+
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 
 use crate::plugins::manager::{DiscoveredPlugin, PluginManager};
 use crate::plugins::registry::{ConfiguredRegistry, RegistryPluginEntry};
-use crate::plugins::security::{TrustStatus, VerificationStatus};
+use crate::plugins::security::{
+    CapabilityDiff, LockedPluginEntry, TrustStatus, VerificationStatus,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PluginManagerTab {
@@ -46,6 +50,30 @@ pub enum PluginManagerAction {
     },
 }
 
+fn entry_is_update(entry: &RegistryPluginEntry, installed: &DiscoveredPlugin) -> bool {
+    if installed.manifest.version != entry.version {
+        return true;
+    }
+    match installed.verification.sha256() {
+        Some(actual_sha) => !actual_sha.eq_ignore_ascii_case(&entry.wasm_sha256),
+        None => true,
+    }
+}
+
+fn count_available_updates(manager: &PluginManager) -> usize {
+    let mut updated_ids: BTreeSet<&str> = BTreeSet::new();
+    for (_, index) in &manager.cached_registries {
+        for entry in &index.entries {
+            if let Some(installed) = manager.plugins.iter().find(|p| p.manifest.id == entry.id) {
+                if entry_is_update(entry, installed) {
+                    updated_ids.insert(&entry.id);
+                }
+            }
+        }
+    }
+    updated_ids.len()
+}
+
 pub fn show_plugin_manager(
     ui_state: &mut PluginManagerUiState,
     manager: &PluginManager,
@@ -58,6 +86,7 @@ pub fn show_plugin_manager(
 
     let mut action = None;
     let mut keep_open = ui_state.open;
+    let updates_available = count_available_updates(manager);
 
     let card_bg = if dark_mode {
         Color32::from_rgb(32, 36, 45)
@@ -73,8 +102,8 @@ pub fn show_plugin_manager(
     egui::Window::new("Plugin Manager (Sandboxed WASM)")
         .collapsible(false)
         .resizable(true)
-        .default_width(680.0)
-        .default_height(520.0)
+        .default_width(700.0)
+        .default_height(540.0)
         .open(&mut keep_open)
         .show(ctx, |ui| {
             if manager.safe_mode {
@@ -102,13 +131,21 @@ pub fn show_plugin_manager(
                     PluginManagerTab::Installed,
                     format!("Installed ({})", manager.plugins.len()),
                 );
-                ui.selectable_value(
-                    &mut ui_state.tab,
-                    PluginManagerTab::Catalog,
+                let catalog_tab_label = if updates_available > 0 {
+                    format!(
+                        "Signed Registries ({}) • {updates_available} update(s)",
+                        manager.registry_store.registries.len()
+                    )
+                } else {
                     format!(
                         "Signed Registries ({})",
                         manager.registry_store.registries.len()
-                    ),
+                    )
+                };
+                ui.selectable_value(
+                    &mut ui_state.tab,
+                    PluginManagerTab::Catalog,
+                    catalog_tab_label,
                 );
                 if let Some(ref busy) = ui_state.busy_status {
                     ui.separator();
@@ -123,10 +160,18 @@ pub fn show_plugin_manager(
 
             match ui_state.tab {
                 PluginManagerTab::Installed => {
-                    show_installed_tab(manager, card_bg, card_border, ui, &mut action);
+                    show_installed_tab(manager, card_bg, card_border, dark_mode, ui, &mut action);
                 }
                 PluginManagerTab::Catalog => {
-                    show_catalog_tab(ui_state, manager, card_bg, card_border, ui, &mut action);
+                    show_catalog_tab(
+                        ui_state,
+                        manager,
+                        updates_available,
+                        card_bg,
+                        card_border,
+                        ui,
+                        &mut action,
+                    );
                 }
             }
         });
@@ -139,6 +184,7 @@ fn show_installed_tab(
     manager: &PluginManager,
     card_bg: Color32,
     card_border: Color32,
+    dark_mode: bool,
     ui: &mut egui::Ui,
     action: &mut Option<PluginManagerAction>,
 ) {
@@ -203,7 +249,7 @@ fn show_installed_tab(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             for plugin in &manager.plugins {
-                render_plugin_card(plugin, manager, card_bg, card_border, ui, action);
+                render_plugin_card(plugin, manager, card_bg, card_border, dark_mode, ui, action);
             }
         });
 }
@@ -211,11 +257,16 @@ fn show_installed_tab(
 fn show_catalog_tab(
     ui_state: &mut PluginManagerUiState,
     manager: &PluginManager,
+    updates_available: usize,
     card_bg: Color32,
     card_border: Color32,
     ui: &mut egui::Ui,
     action: &mut Option<PluginManagerAction>,
 ) {
+    let green = Color32::from_rgb(80, 190, 115);
+    let amber = Color32::from_rgb(235, 170, 55);
+    let red = Color32::from_rgb(235, 90, 85);
+
     ui.label(
         RichText::new(
             "Decentralized Dual-Key Registries: Each registry index is signed by its operator's pinned Ed25519 key (with expiration + anti-rollback sequence), while each plugin is independently signed by its author. Nothing downloads silently and every install/update requires explicit capability review.",
@@ -277,11 +328,28 @@ fn show_catalog_tab(
         if ui
             .add_enabled(
                 !manager.registry_store.registries.is_empty() && ui_state.busy_status.is_none(),
-                egui::Button::new("↻ Refresh Signed Catalogs"),
+                egui::Button::new("↻ Check for Updates / Refresh Catalogs"),
             )
             .clicked()
         {
             *action = Some(PluginManagerAction::RefreshRegistries);
+        }
+        if !manager.cached_registries.is_empty() {
+            ui.separator();
+            if updates_available > 0 {
+                ui.label(
+                    RichText::new(format!("Updates available: {updates_available}"))
+                        .strong()
+                        .size(12.0)
+                        .color(amber),
+                );
+            } else {
+                ui.label(
+                    RichText::new("All installed plugins up to date")
+                        .size(12.0)
+                        .color(green),
+                );
+            }
         }
     });
 
@@ -319,7 +387,7 @@ fn show_catalog_tab(
             if manager.cached_registries.is_empty() {
                 ui.label(
                     RichText::new(
-                        "Click \"Refresh Signed Catalogs\" to fetch and verify plugin listings.",
+                        "Click \"Check for Updates / Refresh Catalogs\" to fetch and verify plugin listings.",
                     )
                     .italics()
                     .size(12.0)
@@ -327,9 +395,6 @@ fn show_catalog_tab(
                 );
                 return;
             }
-
-            let green = Color32::from_rgb(80, 190, 115);
-            let amber = Color32::from_rgb(235, 170, 55);
 
             for (source, index) in &manager.cached_registries {
                 ui.label(
@@ -346,10 +411,12 @@ fn show_catalog_tab(
 
                 for entry in &index.entries {
                     let installed = manager.plugins.iter().find(|p| p.manifest.id == entry.id);
+                    let pinned = manager.lockfile.plugins.get(&entry.id);
+                    let is_update = installed.is_some_and(|p| entry_is_update(entry, p));
                     let status_label = match installed {
                         None => ("Available", Color32::from_rgb(100, 170, 240)),
-                        Some(p) if p.manifest.version == entry.version => ("Installed", green),
-                        Some(_) => ("Update Available", amber),
+                        Some(_) if is_update => ("Update Available", amber),
+                        Some(_) => ("Installed", green),
                     };
 
                     Frame::new()
@@ -360,10 +427,20 @@ fn show_catalog_tab(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(&entry.name).strong().size(13.0));
+                                let version_text = match installed {
+                                    Some(p) if is_update => {
+                                        format!("v{} -> v{}", p.manifest.version, entry.version)
+                                    }
+                                    _ => format!("v{}", entry.version),
+                                };
                                 ui.label(
-                                    RichText::new(format!("v{}", entry.version))
+                                    RichText::new(version_text)
                                         .size(11.5)
-                                        .color(ui.visuals().weak_text_color()),
+                                        .color(if is_update {
+                                            amber
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        }),
                                 );
                                 ui.label(
                                     RichText::new(format!("[{}]", status_label.0))
@@ -387,7 +464,77 @@ fn show_catalog_tab(
                                 .size(11.0)
                                 .color(ui.visuals().weak_text_color()),
                             );
-                            if !entry.capabilities.is_empty() {
+
+                            // Pre-download signer mismatch warning if already pinned under a different author key.
+                            if let Some(locked) = pinned {
+                                if let Some(ref pinned_key) = locked.public_key {
+                                    if !pinned_key.eq_ignore_ascii_case(&entry.author_public_key) {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "⚠ SIGNER KEY DIFFERS from pinned key ({}… -> {}…)",
+                                                &pinned_key[..pinned_key.len().min(12)],
+                                                &entry.author_public_key
+                                                    [..entry.author_public_key.len().min(12)]
+                                            ))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(red),
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Show capability diff inline when updating an already-pinned plugin.
+                            if let Some(locked) = pinned.filter(|_| is_update) {
+                                let diff = CapabilityDiff::compute(
+                                    &locked.approved_capabilities,
+                                    &entry.capabilities,
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Capability diff:").size(11.0).strong(),
+                                    );
+                                    if !diff.has_changes() {
+                                        ui.label(
+                                            RichText::new("No capability changes")
+                                                .size(11.0)
+                                                .color(green),
+                                        );
+                                    } else {
+                                        for cap in &diff.added {
+                                            ui.label(
+                                                RichText::new(format!("[+ {}]", cap.as_str()))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(red),
+                                            )
+                                            .on_hover_text(format!(
+                                                "ADDED: {} (Risk: {})",
+                                                cap.description(),
+                                                cap.risk().label()
+                                            ));
+                                        }
+                                        for cap in &diff.removed {
+                                            ui.label(
+                                                RichText::new(format!("[- {}]", cap.as_str()))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(green),
+                                            )
+                                            .on_hover_text("REMOVED from this version");
+                                        }
+                                        for cap in &diff.unchanged {
+                                            ui.label(
+                                                RichText::new(format!("[= {}]", cap.as_str()))
+                                                    .size(10.5)
+                                                    .monospace()
+                                                    .color(ui.visuals().weak_text_color()),
+                                            );
+                                        }
+                                    }
+                                });
+                            } else if !entry.capabilities.is_empty() {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new("Capabilities:").size(11.0).strong());
                                     for cap in &entry.capabilities {
@@ -400,8 +547,10 @@ fn show_catalog_tab(
                                 });
                             }
                             ui.add_space(4.0);
-                            let btn_text = if installed.is_some() {
+                            let btn_text = if is_update {
                                 "Download Update & Review"
+                            } else if installed.is_some() {
+                                "Re-download & Review"
                             } else {
                                 "Download & Review"
                             };
@@ -429,6 +578,7 @@ fn render_plugin_card(
     manager: &PluginManager,
     card_bg: Color32,
     card_border: Color32,
+    dark_mode: bool,
     ui: &mut egui::Ui,
     action: &mut Option<PluginManagerAction>,
 ) {
@@ -454,6 +604,14 @@ fn render_plugin_card(
         VerificationStatus::HashMismatch { .. } => ("SHA-256 Mismatch", red),
         VerificationStatus::InvalidSignature { .. } => ("Invalid Signature", red),
     };
+
+    let show_upgrade_diff = matches!(
+        plugin.trust,
+        TrustStatus::BinaryChanged { .. }
+            | TrustStatus::SignerChanged { .. }
+            | TrustStatus::CapabilityEscalation { .. }
+    );
+    let pinned_entry = manager.lockfile.plugins.get(&plugin.manifest.id);
 
     Frame::new()
         .fill(card_bg)
@@ -520,16 +678,11 @@ fn render_plugin_card(
                         .color(amber),
                     );
                 }
-                TrustStatus::BinaryChanged {
-                    pinned_sha256,
-                    actual_sha256,
-                } => {
+                TrustStatus::BinaryChanged { .. } => {
                     ui.label(
-                        RichText::new(format!(
-                            "Warning: plugin binary changed on disk ({}… -> {}…). Review before re-approving.",
-                            &pinned_sha256[..pinned_sha256.len().min(12)],
-                            &actual_sha256[..actual_sha256.len().min(12)]
-                        ))
+                        RichText::new(
+                            "Plugin binary changed on disk. Review the side-by-side diff below before re-approving.",
+                        )
                         .size(11.5)
                         .color(amber),
                     );
@@ -544,13 +697,11 @@ fn render_plugin_card(
                         .color(red),
                     );
                 }
-                TrustStatus::CapabilityEscalation { added } => {
-                    let added_names: Vec<&str> = added.iter().map(|c| c.as_str()).collect();
+                TrustStatus::CapabilityEscalation { .. } => {
                     ui.label(
-                        RichText::new(format!(
-                            "PRIVILEGE ESCALATION: Requests new capability(s): {}",
-                            added_names.join(", ")
-                        ))
+                        RichText::new(
+                            "PRIVILEGE ESCALATION: This update requests new capabilities not in your pinned lockfile.",
+                        )
                         .size(11.5)
                         .strong()
                         .color(red),
@@ -559,24 +710,19 @@ fn render_plugin_card(
                 _ => {}
             }
 
-            if !plugin.manifest.capabilities.is_empty() {
+            if show_upgrade_diff {
+                if let Some(pinned) = pinned_entry {
+                    ui.add_space(4.0);
+                    render_upgrade_diff_box(plugin, pinned, dark_mode, ui);
+                }
+            } else if !plugin.manifest.capabilities.is_empty() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Capabilities:").size(11.5).strong());
                     for cap in &plugin.manifest.capabilities {
-                        let is_escalated = matches!(
-                            &plugin.trust,
-                            TrustStatus::CapabilityEscalation { added } if added.contains(cap)
-                        );
-                        let cap_color = if is_escalated {
-                            red
-                        } else {
-                            ui.visuals().text_color()
-                        };
                         ui.label(
                             RichText::new(format!("[{}]", cap.as_str()))
                                 .size(11.0)
-                                .monospace()
-                                .color(cap_color),
+                                .monospace(),
                         )
                         .on_hover_text(format!(
                             "{} (Risk: {})",
@@ -645,6 +791,171 @@ fn render_plugin_card(
                             });
                         }
                     }
+                }
+            });
+        });
+}
+
+fn short_hex(s: &str) -> String {
+    if s.len() > 16 {
+        format!("{}…", &s[..16])
+    } else {
+        s.to_owned()
+    }
+}
+
+fn render_upgrade_diff_box(
+    plugin: &DiscoveredPlugin,
+    pinned: &LockedPluginEntry,
+    dark_mode: bool,
+    ui: &mut egui::Ui,
+) {
+    let green = Color32::from_rgb(80, 190, 115);
+    let amber = Color32::from_rgb(235, 170, 55);
+    let red = Color32::from_rgb(235, 90, 85);
+
+    let box_bg = if dark_mode {
+        Color32::from_rgb(24, 27, 35)
+    } else {
+        Color32::from_rgb(252, 249, 242)
+    };
+    let box_border = if matches!(
+        plugin.trust,
+        TrustStatus::SignerChanged { .. } | TrustStatus::CapabilityEscalation { .. }
+    ) {
+        red
+    } else {
+        amber
+    };
+
+    let actual_sha = plugin.verification.sha256().unwrap_or("n/a");
+    let sha_changed = !pinned.sha256.eq_ignore_ascii_case(actual_sha);
+    let pinned_pk = pinned.public_key.as_deref().unwrap_or("(unsigned)");
+    let actual_pk = plugin.verification.public_key().unwrap_or("(unsigned)");
+    let pk_changed = pinned.public_key.as_deref() != plugin.verification.public_key();
+    let version_changed = pinned.version != plugin.manifest.version;
+
+    let diff =
+        CapabilityDiff::compute(&pinned.approved_capabilities, &plugin.manifest.capabilities);
+
+    Frame::new()
+        .fill(box_bg)
+        .stroke(Stroke::new(1.0, box_border))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(8))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new("Side-by-Side Upgrade Diff (Pinned vs New)")
+                    .strong()
+                    .size(11.5),
+            );
+            ui.add_space(4.0);
+
+            egui::Grid::new(("plugin_upgrade_diff", &plugin.manifest.id))
+                .num_columns(3)
+                .spacing([14.0, 3.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("Field").strong().size(11.0));
+                    ui.label(RichText::new("Pinned (Approved)").strong().size(11.0));
+                    ui.label(RichText::new("New on Disk").strong().size(11.0));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Version").size(11.0));
+                    ui.label(
+                        RichText::new(format!("v{}", pinned.version))
+                            .monospace()
+                            .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!("v{}", plugin.manifest.version))
+                            .monospace()
+                            .size(11.0)
+                            .color(if version_changed {
+                                amber
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                    );
+                    ui.end_row();
+
+                    ui.label(RichText::new("SHA-256").size(11.0));
+                    ui.label(
+                        RichText::new(short_hex(&pinned.sha256))
+                            .monospace()
+                            .size(11.0),
+                    )
+                    .on_hover_text(&pinned.sha256);
+                    ui.label(
+                        RichText::new(short_hex(actual_sha))
+                            .monospace()
+                            .size(11.0)
+                            .color(if sha_changed {
+                                amber
+                            } else {
+                                ui.visuals().text_color()
+                            }),
+                    )
+                    .on_hover_text(actual_sha);
+                    ui.end_row();
+
+                    ui.label(RichText::new("Signer Key").size(11.0));
+                    ui.label(RichText::new(short_hex(pinned_pk)).monospace().size(11.0))
+                        .on_hover_text(pinned_pk);
+                    let pk_text = RichText::new(short_hex(actual_pk))
+                        .monospace()
+                        .size(11.0)
+                        .color(if pk_changed { red } else { green });
+                    let pk_text = if pk_changed {
+                        pk_text.strong()
+                    } else {
+                        pk_text
+                    };
+                    ui.label(pk_text).on_hover_text(actual_pk);
+                    ui.end_row();
+                });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Capabilities:").strong().size(11.0));
+                if !diff.has_changes() {
+                    ui.label(RichText::new("No changes").size(11.0).color(green));
+                }
+                for cap in &diff.added {
+                    ui.label(
+                        RichText::new(format!("[+ {}]", cap.as_str()))
+                            .size(10.5)
+                            .strong()
+                            .monospace()
+                            .color(red),
+                    )
+                    .on_hover_text(format!(
+                        "NEWLY REQUESTED: {} (Risk: {})",
+                        cap.description(),
+                        cap.risk().label()
+                    ));
+                }
+                for cap in &diff.removed {
+                    ui.label(
+                        RichText::new(format!("[- {}]", cap.as_str()))
+                            .size(10.5)
+                            .monospace()
+                            .color(green),
+                    )
+                    .on_hover_text("REMOVED in this version");
+                }
+                for cap in &diff.unchanged {
+                    ui.label(
+                        RichText::new(format!("[= {}]", cap.as_str()))
+                            .size(10.5)
+                            .monospace()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .on_hover_text(format!(
+                        "Unchanged: {} (Risk: {})",
+                        cap.description(),
+                        cap.risk().label()
+                    ));
                 }
             });
         });

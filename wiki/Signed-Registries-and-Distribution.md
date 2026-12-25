@@ -7,7 +7,7 @@ NotepadRS includes a built-in **Signed Registries** catalog (inside **Plugin Man
 ## Decentralized by Design (No Central Gatekeeper)
 
 NotepadRS **does not** force every plugin through a single centralized approval queue:
-- An **official registry** only needs to list CI-built first-party plugins (such as `text-tools` and `json-base64-tools`).
+- An **official registry** only needs to list CI-built first-party plugins (such as `text-tools`, `json-base64-tools`, `hash-uuid-tools`, and `markdown-csv-tools`).
 - **Any independent developer, community, or company** can host their own signed `registry.json` on GitHub Pages, GitHub Releases, or any static HTTPS host and share their `(Registry URL, Ed25519 Public Key)`.
 - **Users** choose which registries to trust, pin each registry's public key locally, and still approve every installed plugin's capabilities before it can ever run.
 
@@ -25,7 +25,7 @@ sequenceDiagram
     Note over User: Verify Registry Ed25519 signature vs pinned key<br/>Verify sequence ≥ last_sequence (anti-rollback)<br/>Verify now ≤ expires_at (anti-freeze, ≤ 90d window)
     User->>Host: Download plugin.toml & plugin.wasm (HTTPS, bounded)
     Note over User: Verify Author Ed25519 signature (notepadrs-plugin-v2)<br/>Verify Author public key == registry entry's author_public_key<br/>Verify WASM SHA-256 == registry entry's wasm_sha256<br/>Verify manifest capabilities == registry entry's capabilities
-    User->>User: Install without auto-enabling<br/>(PendingApproval on new install, or diff warning on update)
+    User->>User: Install without auto-enabling<br/>(PendingApproval on new install, or side-by-side diff on update)
 ```
 
 ### Security Properties Enforced Automatically
@@ -43,7 +43,7 @@ sequenceDiagram
    - For offline/air-gapped environments, a registry's **Index URL / Path** may also point to a local signed `registry.json` file whose entries reference safe relative paths (no leading `/` or `\`, no `..`, and no symlinks) resolved inside that registry's directory.
    - All reads/downloads are strictly size-bounded (`registry.json` ≤ 2 MB, `plugin.toml` ≤ 128 KB, `plugin.wasm` ≤ 16 MB).
 5. **Mandatory Local Capability Review**:
-   - Nothing executes automatically after downloading: a **new install** enters `PendingApproval` (**Approve & Enable**), while an **update** to an already-pinned plugin enters `BinaryChanged`, `SignerChanged`, or `CapabilityEscalation` (**Re-Approve & Pin**) until you explicitly review and approve it.
+   - Nothing executes automatically after downloading: a **new install** enters `PendingApproval` (**Approve & Enable**), while an **update** to an already-pinned plugin enters `BinaryChanged`, `SignerChanged`, or `CapabilityEscalation` with a **Side-by-Side Upgrade Diff** until you explicitly review and click **Re-Approve & Pin**.
 
 ---
 
@@ -55,9 +55,9 @@ sequenceDiagram
    - **Name** (e.g., `My Team Plugins`; 1–128 printable characters)
    - **Index URL / Path** pointing to `https://.../registry.json` (or a local signed `registry.json` path; non-`https://` remote URLs and duplicate registry sources are rejected immediately)
    - **Pinned Public Key** (64 hex characters provided by the registry maintainer)
-4. Click **Add Registry**, then click **↻ Refresh Signed Catalogs**.
-5. Browse verified listings and click **Download & Review** (or **Download Update & Review**).
-6. NotepadRS switches to the **Installed** tab—inspect the capability badges and click **Approve & Enable** (for new installs) or **Re-Approve & Pin** (for updates).
+4. Click **Add Registry**, then click **↻ Check for Updates / Refresh Catalogs**.
+5. NotepadRS summarizes available updates (`Updates available: N`), flags any pre-download **signer key mismatch**, and displays inline **`+ added` / `- removed` / `= unchanged`** capability diffs on updatable cards. Click **Download & Review** (or **Download Update & Review**).
+6. NotepadRS switches to the **Installed** tab—inspect the capability badges (or Side-by-Side Upgrade Diff) and click **Approve & Enable** (for new installs) or **Re-Approve & Pin** (for updates).
 
 ---
 

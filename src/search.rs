@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use regex::{Regex, RegexBuilder};
 use walkdir::WalkDir;
 
-use crate::document::{byte_to_char_index, decode_bytes, Document};
+use crate::document::{byte_to_char_index, decode_bytes, encode_text, Document};
+use crate::fs_util::{atomic_write_regular_file, read_regular_file_bounded};
 
 /// Configuration for Find & Replace operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +408,98 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
     report
 }
 
+/// Summary produced by a dry-run preview or live execution of Replace in Files.
+#[derive(Debug, Clone, Default)]
+pub struct BulkReplaceReport {
+    pub files_scanned: usize,
+    pub files_modified: usize,
+    pub total_replacements: usize,
+    pub modified_paths: Vec<PathBuf>,
+    pub write_errors: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Recursively replaces matches across regular text files in `opts.directory`.
+///
+/// Security invariants:
+/// - Never follows symlinks (neither during directory traversal nor on read/write).
+/// - Skips binary files, ignored build/VCS directories, and files exceeding `max_file_size_bytes`.
+/// - Preserves each file's detected `TextEncoding` and `LineEnding`.
+/// - Writes atomically via `atomic_write_regular_file` when `dry_run == false`.
+pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplaceReport {
+    let mut report = BulkReplaceReport::default();
+    if opts.search.query.is_empty() {
+        return report;
+    }
+    if !opts.directory.is_dir() {
+        report.error = Some(format!(
+            "Directory does not exist: {}",
+            opts.directory.display()
+        ));
+        return report;
+    }
+
+    if let Err(err) = build_regex(&opts.search) {
+        report.error = Some(err);
+        return report;
+    }
+
+    let patterns = parse_filter_patterns(&opts.file_filter);
+    let walker = WalkDir::new(&opts.directory)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !is_ignored_dir(e.path(), e.depth()));
+
+    for entry in walker.flatten() {
+        if entry.path_is_symlink() || !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if !matches_file_filter(path, &patterns) {
+            continue;
+        }
+        let Ok(bytes) = read_regular_file_bounded(path, opts.max_file_size_bytes) else {
+            continue;
+        };
+        if is_likely_binary(&bytes) {
+            continue;
+        }
+
+        report.files_scanned += 1;
+        let (text, encoding, line_ending) = decode_bytes(&bytes);
+        let (updated, count) = match replace_all(&text, &opts.search) {
+            Ok(res) => res,
+            Err(err) => {
+                report.error = Some(err);
+                return report;
+            }
+        };
+        if count == 0 {
+            continue;
+        }
+
+        if dry_run {
+            report.files_modified += 1;
+            report.total_replacements += count;
+            report.modified_paths.push(path.to_path_buf());
+        } else {
+            let encoded = encode_text(&updated, encoding, line_ending);
+            match atomic_write_regular_file(path, &encoded) {
+                Ok(()) => {
+                    report.files_modified += 1;
+                    report.total_replacements += count;
+                    report.modified_paths.push(path.to_path_buf());
+                }
+                Err(e) => {
+                    report.write_errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    report
+}
+
 /// Returns true for directories that should be skipped by default during workspace walks/searches.
 pub fn is_ignored_dir(path: &Path, depth: usize) -> bool {
     if depth == 0 {
@@ -681,5 +774,65 @@ mod tests {
         assert_eq!(report.files_searched, 2);
         assert_eq!(report.files_matched, 2);
         assert_eq!(report.hits.len(), 2);
+    }
+
+    #[test]
+    fn replace_in_files_preserves_encoding_skips_symlinks_and_supports_dry_run() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("outside.txt");
+        fs::write(&secret, "old_token stays safe\n").unwrap();
+
+        let crlf_bom = dir.path().join("win.txt");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(b"first old_token\r\nsecond old_token\r\n");
+        fs::write(&crlf_bom, &raw).unwrap();
+
+        let bin_file = dir.path().join("bin.txt");
+        fs::write(&bin_file, b"\0\x01old_token\0").unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+        }
+
+        let opts = FindInFilesOptions {
+            search: SearchOptions {
+                query: "old_token".to_owned(),
+                replace_with: "new_token".to_owned(),
+                ..Default::default()
+            },
+            directory: dir.path().to_path_buf(),
+            file_filter: "*.txt".to_owned(),
+            ..Default::default()
+        };
+
+        // 1. Dry-run reports exact counts without modifying disk.
+        let dry = replace_in_files(&opts, true);
+        assert!(dry.error.is_none());
+        assert_eq!(dry.files_modified, 1);
+        assert_eq!(dry.total_replacements, 2);
+        assert_eq!(fs::read(&crlf_bom).unwrap(), raw);
+
+        // 2. Live replace updates only the regular text file, preserving UTF-8 BOM + CRLF!
+        let live = replace_in_files(&opts, false);
+        assert!(live.error.is_none());
+        assert!(live.write_errors.is_empty());
+        assert_eq!(live.files_modified, 1);
+        assert_eq!(live.total_replacements, 2);
+
+        let updated_bytes = fs::read(&crlf_bom).unwrap();
+        assert!(updated_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(
+            &updated_bytes[3..],
+            b"first new_token\r\nsecond new_token\r\n"
+        );
+        // Symlinked outside file and binary file must be completely untouched!
+        assert_eq!(
+            fs::read_to_string(&secret).unwrap(),
+            "old_token stays safe\n"
+        );
+        assert_eq!(fs::read(&bin_file).unwrap(), b"\0\x01old_token\0");
     }
 }

@@ -18,7 +18,9 @@ struct CacheKey {
     text_len: usize,
     language: String,
     dark_mode: bool,
+    syntax_theme: String,
     font_size_bits: u32,
+    font_family_is_mono: bool,
     wrap_width_bits: u32,
     matches_hash: u64,
     active_match: Option<usize>,
@@ -30,6 +32,7 @@ pub struct SyntaxHighlighter {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
     languages: Vec<String>,
+    themes: Vec<String>,
     cache: Option<(CacheKey, LayoutJob)>,
 }
 
@@ -57,10 +60,17 @@ impl SyntaxHighlighter {
         languages.push("Plain Text".to_owned());
         languages.extend(names);
 
+        let mut theme_names: Vec<String> = theme_set.themes.keys().cloned().collect();
+        theme_names.sort_unstable();
+        let mut themes = Vec::with_capacity(theme_names.len() + 1);
+        themes.push("Auto".to_owned());
+        themes.extend(theme_names);
+
         Self {
             syntax_set,
             theme_set,
             languages,
+            themes,
             cache: None,
         }
     }
@@ -68,6 +78,11 @@ impl SyntaxHighlighter {
     /// Returns all available syntax language names, starting with `"Plain Text"`.
     pub fn languages(&self) -> &[String] {
         &self.languages
+    }
+
+    /// Returns all available syntax theme names, starting with `"Auto"`.
+    pub fn themes(&self) -> &[String] {
+        &self.themes
     }
 
     /// Auto-detects a syntax language name from file path extension/filename or first line (shebang).
@@ -118,12 +133,50 @@ impl SyntaxHighlighter {
         active_match: Option<usize>,
         bracket_pair: Option<(usize, usize)>,
     ) -> LayoutJob {
+        self.layout_job_with_options(
+            text,
+            None,
+            language,
+            dark_mode,
+            "Auto",
+            egui::FontFamily::Monospace,
+            font_size,
+            wrap_width,
+            matches,
+            active_match,
+            bracket_pair,
+        )
+    }
+
+    /// Full layout entry point supporting custom syntax themes, font family, and
+    /// O(1) large-file cache keying via `doc_revision`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_job_with_options(
+        &mut self,
+        text: &str,
+        doc_revision: Option<u64>,
+        language: &str,
+        dark_mode: bool,
+        syntax_theme: &str,
+        font_family: egui::FontFamily,
+        font_size: f32,
+        wrap_width: f32,
+        matches: &[SearchMatch],
+        active_match: Option<usize>,
+        bracket_pair: Option<(usize, usize)>,
+    ) -> LayoutJob {
+        let text_hash = match doc_revision {
+            Some(rev) if text.len() > 256 * 1024 => hash_large_text(rev, text),
+            _ => hash_str(text),
+        };
         let key = CacheKey {
-            text_hash: hash_str(text),
+            text_hash,
             text_len: text.len(),
             language: language.to_owned(),
             dark_mode,
+            syntax_theme: syntax_theme.to_owned(),
             font_size_bits: font_size.to_bits(),
+            font_family_is_mono: matches!(font_family, egui::FontFamily::Monospace),
             wrap_width_bits: wrap_width.to_bits(),
             matches_hash: hash_matches(matches),
             active_match,
@@ -140,6 +193,8 @@ impl SyntaxHighlighter {
             text,
             language,
             dark_mode,
+            syntax_theme,
+            font_family,
             font_size,
             wrap_width,
             matches,
@@ -156,6 +211,8 @@ impl SyntaxHighlighter {
         text: &str,
         language: &str,
         dark_mode: bool,
+        syntax_theme: &str,
+        font_family: egui::FontFamily,
         font_size: f32,
         wrap_width: f32,
         matches: &[SearchMatch],
@@ -165,7 +222,7 @@ impl SyntaxHighlighter {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width;
 
-        let font_id = FontId::monospace(font_size);
+        let font_id = FontId::new(font_size, font_family);
         let default_fg = if dark_mode {
             Color32::from_rgb(220, 224, 232)
         } else {
@@ -176,7 +233,7 @@ impl SyntaxHighlighter {
             return job;
         }
 
-        // Fast path for Plain Text or very large documents (>500 KB) to keep typing responsive.
+        // Fast path for Plain Text or very large documents (>512 KB) to keep typing responsive.
         let use_plain = language == "Plain Text" || text.len() > 512 * 1024;
         if use_plain {
             append_with_overlays(
@@ -197,15 +254,21 @@ impl SyntaxHighlighter {
             .find_syntax_by_name(language)
             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
 
-        let theme_name = if dark_mode {
+        let fallback_theme = if dark_mode {
             "base16-ocean.dark"
         } else {
             "InspiredGitHub"
         };
+        let requested_theme = if syntax_theme.is_empty() || syntax_theme == "Auto" {
+            fallback_theme
+        } else {
+            syntax_theme
+        };
         let theme = self
             .theme_set
             .themes
-            .get(theme_name)
+            .get(requested_theme)
+            .or_else(|| self.theme_set.themes.get(fallback_theme))
             .or_else(|| self.theme_set.themes.values().next())
             .expect("syntect default themes should not be empty");
 
@@ -457,6 +520,18 @@ fn append_with_search_highlights(
 fn hash_str(s: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     s.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_large_text(revision: u64, s: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    revision.hash(&mut hasher);
+    s.len().hash(&mut hasher);
+    let bytes = s.as_bytes();
+    let head = &bytes[..bytes.len().min(64)];
+    let tail = &bytes[bytes.len().saturating_sub(64)..];
+    head.hash(&mut hasher);
+    tail.hash(&mut hasher);
     hasher.finish()
 }
 

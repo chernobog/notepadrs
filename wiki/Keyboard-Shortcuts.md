@@ -26,14 +26,15 @@ On macOS, `Ctrl` shortcuts automatically map to `Cmd` (`⌘`).
 |---|---|---|
 | `Ctrl+Z` | `Cmd+Z` | Undo |
 | `Ctrl+Y` or `Ctrl+Shift+Z` | `Cmd+Shift+Z` or `Cmd+Y` | Redo |
-| `Tab` | `Tab` | Indent any selected text's lines by 4 spaces (or insert 4 spaces at cursor) |
+| `Ctrl+,` | `Cmd+,` | Open Preferences (tab width, spaces vs tabs, syntax theme, font) |
+| `Tab` | `Tab` | Indent any selected text's lines (or insert configured indent at cursor) |
 | `Shift+Tab` | `Shift+Tab` | Unindent current line or lines touched by selection |
 | `Enter` | `Enter` | New line with smart auto-indentation |
 | `Ctrl+D` | `Cmd+D` | Duplicate current line |
 
 ---
 
-## Search, Palettes & Navigation
+## Search, Bookmarks, Palettes & Navigation
 
 | Linux / Windows | macOS | Action |
 |---|---|---|
@@ -41,11 +42,14 @@ On macOS, `Ctrl` shortcuts automatically map to `Cmd` (`⌘`).
 | `Ctrl+P` | `Cmd+P` | Open Fuzzy Quick Switcher (open tabs & workspace files) |
 | `Ctrl+F` | `Cmd+F` | Open Find bar |
 | `Ctrl+H` | `Cmd+H` | Open Find & Replace bar |
-| `Ctrl+Shift+F` | `Cmd+Shift+F` | Find in All Open Tabs / Find in Files |
+| `Ctrl+Shift+F` | `Cmd+Shift+F` | Find / Replace in All Open Tabs or Files |
 | `F3` | `F3` | Find Next match |
 | `Shift+F3` | `Shift+F3` | Find Previous match |
+| `Ctrl+F2` | `Cmd+F2` | Toggle Bookmark on current line (or click the line-number gutter) |
+| `F2` | `F2` | Jump to Next Bookmark |
+| `Shift+F2` | `Shift+F2` | Jump to Previous Bookmark |
 | `Ctrl+G` | `Cmd+G` | Go to Line |
-| `Esc` | `Esc` | Close active palette, dialog, Find bar, Search Results, or Diagnostics |
+| `Esc` | `Esc` | Close active palette, Preferences, dialog, Find bar, Search Results, or Diagnostics |
 
 ---
 

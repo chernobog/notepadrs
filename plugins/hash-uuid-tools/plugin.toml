@@ -1,0 +1,52 @@
+id = "io.notepadrs.hash-uuid-tools"
+name = "Hash, UUID & Encoding Tools"
+version = "0.1.0"
+description = "Compute SHA-256 and FNV-1a hashes, generate deterministic UUIDv5 identifiers, and Hex/URL encode or decode text inside a zero-dependency WASM sandbox."
+author = "NotepadRS"
+wasm = "plugin.wasm"
+capabilities = [
+    "document:read_active",
+    "document:edit_active",
+    "selection:read",
+    "selection:replace",
+    "ui:status_notice",
+]
+
+[limits]
+max_memory_mb = 16
+max_fuel = 25000000
+
+[[commands]]
+id = "sha256"
+title = "Compute SHA-256 Digest"
+export = "cmd_sha256"
+
+[[commands]]
+id = "fnv1a_64"
+title = "Compute FNV-1a 64-bit Hash"
+export = "cmd_fnv1a_64"
+
+[[commands]]
+id = "uuid_v5"
+title = "Generate Deterministic UUIDv5 (DNS)"
+export = "cmd_uuid_v5"
+
+[[commands]]
+id = "hex_encode"
+title = "Hex Encode"
+export = "cmd_hex_encode"
+
+[[commands]]
+id = "hex_decode"
+title = "Hex Decode"
+export = "cmd_hex_decode"
+
+[[commands]]
+id = "url_encode"
+title = "URL Percent-Encode"
+export = "cmd_url_encode"
+
+[[commands]]
+id = "url_decode"
+title = "URL Percent-Decode"
+export = "cmd_url_decode"

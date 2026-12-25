@@ -1,5 +1,7 @@
 pub mod document;
 pub mod fs_util;
+pub mod icon;
+pub mod ipc;
 pub mod plugins;
 pub mod search;
 pub mod session;

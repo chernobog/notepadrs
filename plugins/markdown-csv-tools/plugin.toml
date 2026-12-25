@@ -1,0 +1,38 @@
+id = "io.notepadrs.markdown-csv-tools"
+name = "Markdown & CSV Tools"
+version = "0.1.0"
+description = "Generate Markdown Tables of Contents, align GFM pipe tables, convert CSV to Markdown tables, and validate CSV columns with clickable diagnostics."
+author = "NotepadRS"
+wasm = "plugin.wasm"
+capabilities = [
+    "document:read_active",
+    "document:edit_active",
+    "selection:read",
+    "selection:replace",
+    "ui:status_notice",
+    "ui:diagnostics",
+]
+
+[limits]
+max_memory_mb = 16
+max_fuel = 25000000
+
+[[commands]]
+id = "md_toc"
+title = "Generate Markdown Table of Contents"
+export = "cmd_md_toc"
+
+[[commands]]
+id = "md_format_tables"
+title = "Align Markdown Tables"
+export = "cmd_md_format_tables"
+
+[[commands]]
+id = "csv_to_md"
+title = "Convert CSV to Markdown Table"
+export = "cmd_csv_to_md"
+
+[[commands]]
+id = "csv_validate"
+title = "Validate CSV Columns (Diagnostics)"
+export = "cmd_csv_validate"

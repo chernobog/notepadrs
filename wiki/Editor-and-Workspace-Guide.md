@@ -23,7 +23,16 @@ Just like Notepad++, you never have to save a temporary note before closing Note
 
 1. While you edit, NotepadRS debounces session writes (every ~1.2 seconds) and also performs a final save automatically on exit.
 2. Untitled scratchpads and unsaved edits to disk-backed files are written atomically to `backups/` alongside `session.json`.
-3. On next launch, NotepadRS restores all open tabs, unsaved scratchpad contents, dirty file buffers, your workspace folder, and UI settings (dark/light theme, font size, word wrap, line numbers, sidebar, split view, and Markdown preview state).
+3. On next launch, NotepadRS restores all open tabs, unsaved scratchpad contents, dirty file buffers, per-tab bookmarks, your workspace folder, and Preferences (dark/light UI mode, syntax theme, font family, font size, tab width, spaces vs hard tabs, word wrap, line numbers, sidebar, split view, and Markdown preview state).
+
+---
+
+## Preferences & Customization (`Ctrl+,`)
+
+Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Edit -> Preferences...** to customize your editing environment:
+- **Indentation**: Set **Tab width** (`1–8` columns, with quick `2` / `4` / `8` presets) and choose between **Spaces** (default) or **Hard Tabs (`\t`)**.
+- **Syntax Color Theme**: Keep **Auto (Follow Dark/Light)** or pick any built-in `syntect` color scheme (such as `base16-ocean.dark`, `Solarized (dark)`, `Solarized (light)`, `InspiredGitHub`, `base16-eighties.dark`, `base16-mocha.dark`, or `base16-ocean.light`).
+- **Typography & Display**: Toggle **Monospace** vs **Proportional** font family, adjust **Font size** (`9–36 pt`), **Dark UI Mode**, **Word Wrap**, and **Line Numbers**, or click **Reset Defaults**.
 
 ---
 
@@ -35,7 +44,8 @@ NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or 
 - Continuous typing within a 750ms window is automatically coalesced into clean undo steps.
 - `Ctrl+Z` / `Ctrl+Y` (`Cmd+Shift+Z`) applies to the active document when an editor pane has focus (or no text input is focused), leaving native input undo intact while typing in the Find bar, Replace box, Sidebar filter, or Plugin Manager fields.
 - Every programmatic edit participates in the exact same undo history—so you can cleanly undo:
-  - **Replace** and **Replace All**
+  - **Replace**, **Replace All**, and **Replace in Open Tabs**
+  - **Delete Bookmarked Lines**
   - **Duplicate Current Line** (`Ctrl+D`)
   - **Trim Trailing Whitespace**
   - **Tab / Shift+Tab** block indentation and **Enter** auto-indentation
@@ -43,11 +53,21 @@ NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or 
   - Applying a **WASM plugin** transform
   - **Reload from Disk**
 
+### Classic Notepad++ Bookmarks (`Ctrl+F2` / `F2` / `Shift+F2`)
+
+Mark important lines while navigating long logs or source files:
+- **Toggle Bookmark**: Press `Ctrl+F2` (`Cmd+F2`) or click directly in the line-number gutter beside any line. Bookmarked lines display a blue circular indicator dot in the gutter and persist across sessions in `session.json`.
+- **Navigate Bookmarks**: Press `F2` to jump to the next bookmark (wrapping around to the top) or `Shift+F2` to jump to the previous bookmark.
+- **Bulk Bookmark Actions** (**Search -> Bookmarks** or via Command Palette):
+  - **Copy Bookmarked Lines**: Copies all bookmarked lines in order to your clipboard.
+  - **Delete Bookmarked Lines**: Removes all bookmarked lines in a single undoable edit.
+  - **Clear All Bookmarks**: Removes all bookmark markers from the active tab.
+
 ### Auto-Indent & Block Indent / Unindent
 
-- **Auto-Indent on `Enter`**: Pressing `Enter` preserves the current line's leading whitespace. If the text before the cursor ends with an opening delimiter (`{`, `(`, `[`, or `:`), NotepadRS automatically adds one extra indentation level (4 spaces).
-- **Block Indent (`Tab`)**: With any text selected (single- or multi-line), pressing `Tab` indents every touched line by 4 spaces while keeping the selection aligned (leaving a trailing untouched line unindented if the selection ends right after a newline). With no selection, `Tab` inserts 4 spaces at the cursor.
-- **Block Unindent (`Shift+Tab`)**: Removes up to 4 leading spaces (or a leading `\t`) from the current line or every line touched by the active selection.
+- **Auto-Indent on `Enter`**: Pressing `Enter` preserves the current line's leading whitespace. If the text before the cursor ends with an opening delimiter (`{`, `(`, `[`, or `:`), NotepadRS automatically adds one extra indentation level (using your configured Tab Width and Spaces vs Tabs preference).
+- **Block Indent (`Tab`)**: With any text selected (single- or multi-line), pressing `Tab` indents every touched line by one indent unit while keeping the selection aligned (leaving a trailing untouched line unindented if the selection ends right after a newline). With no selection, `Tab` inserts your configured spaces or `\t` at the cursor.
+- **Block Unindent (`Shift+Tab`)**: Removes up to one tab-width of leading spaces (or a leading `\t`) from the current line or every line touched by the active selection.
 
 ### Matching Bracket Highlighting
 
@@ -68,7 +88,7 @@ Every 2 seconds, NotepadRS checks the on-disk `(modified timestamp, byte length)
 Click **Split** in the status bar, press `Ctrl+\` (`Cmd+\`), or right-click a tab -> **Open in Split View**:
 - View and edit **two different tabs side-by-side**, or open the **same tab** in both panes to compare two parts of a long file with independent scroll positions.
 - Use the right pane's compact header bar to switch its displayed tab, **Swap Left and Right Views (`⇄`)**, or close Split View (`×`).
-- Focused-document shortcuts (Save, Find, Undo/Redo, Go to Line, Plugin commands) apply to whichever pane currently has focus.
+- Focused-document shortcuts (Save, Find, Undo/Redo, Bookmarks, Go to Line, Plugin commands) apply to whichever pane currently has focus.
 
 ---
 
@@ -89,10 +109,10 @@ Toggle the resizable right-hand GFM Markdown preview with `Ctrl+Shift+M` (`Cmd+S
 
 ---
 
-## Syntax Highlighting, Line Endings, Encodings & Status Bar
+## Syntax Highlighting, Large-File Performance, Line Endings, Encodings & Status Bar
 
-- **Syntax Highlighting**: Automatic language detection by file extension and `#!` shebang lines, with manual override via the **Language** menu or clickable language selector in the status bar. Highlighted `LayoutJob`s are cached per frame for smooth editing even on large files.
-- **Pixel-Aligned Line Numbers**: Dynamic gutter width scales automatically with line count and stays visually aligned with wrapped lines when **Word Wrap** (`Alt+Z`) is enabled.
+- **Syntax Highlighting & Large-File Performance**: Automatic language detection by file extension and `#!` shebang lines, selectable `syntect` themes in **Preferences (`Ctrl+,`)**, and manual language override via the **Language** menu or status bar. Each document maintains a synchronized **`ropey::Rope`** line/character index for fast `O(log N)` line/column calculations, and files larger than 256 KB use an `O(1)` `doc_revision`-keyed `LayoutJob` cache to avoid hashing the full buffer on every frame.
+- **Pixel-Aligned Line Numbers & Bookmark Gutter**: Dynamic gutter width scales automatically with line count, renders clickable blue bookmark dots, and stays visually aligned with wrapped lines when **Word Wrap** (`Alt+Z`) is enabled.
 - **Line Endings (EOL)**: Detects and preserves **Unix (`LF`)**, **Windows (`CRLF`)**, and **Macintosh (`CR`)**. Convert anytime via **Edit -> EOL Conversion** or the status bar.
 - **Text Encodings**: Detects and round-trips **UTF-8**, **UTF-8-BOM**, **UTF-16 LE**, **UTF-16 BE**, and **ANSI (Windows-1252)**. Change anytime via the **Encoding** menu or status bar.
 - **Status Bar**: Displays live document metrics (`length`, `lines`, `words`), caret & selection info (`Ln`, `Col`, `Sel`), quick toggles (**Sidebar**, **Split**, **Preview**), clickable **Language / EOL / Encoding / Zoom** controls, and transient status notices from editor actions and plugins.

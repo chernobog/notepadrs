@@ -66,7 +66,7 @@ Notice what is **not** in this table: no filesystem read/write, no arbitrary net
 
 ## Built-in Starter Plugins
 
-NotepadRS ships with two reference plugins under `plugins/`:
+NotepadRS ships with four reference plugins under `plugins/`:
 
 ### 1. Text Tools (`io.notepadrs.text-tools`)
 - **Sort Lines (A -> Z)** and **Sort Lines (Z -> A)**
@@ -81,6 +81,19 @@ NotepadRS ships with two reference plugins under `plugins/`:
 - **Minify JSON** — strips unnecessary whitespace from valid JSON (reports parse errors in the status notice on invalid JSON)
 - **Base64 Encode** / **Base64 Decode**
 
+### 3. Hash, UUID & Encoding Tools (`io.notepadrs.hash-uuid-tools`, zero external deps)
+- **Compute SHA-256 Digest** (pure-Rust FIPS 180-4 SHA-256)
+- **Compute FNV-1a 64-bit Hash**
+- **Generate Deterministic UUIDv5 (DNS)** (RFC 4122 deterministic derivation with zero WASI entropy)
+- **Hex Encode** / **Hex Decode**
+- **URL Percent-Encode** / **URL Percent-Decode** (RFC 3986)
+
+### 4. Markdown & CSV Tools (`io.notepadrs.markdown-csv-tools`, zero external deps)
+- **Generate Markdown Table of Contents** — extracts headings outside fenced code blocks and generates GitHub-style anchor links
+- **Align Markdown Tables** — formats GFM pipe tables cleanly while preserving left/center/right alignment markers
+- **Convert CSV to Markdown Table** — parses RFC 4180 CSV into an aligned GFM pipe table
+- **Validate CSV Columns (Diagnostics)** — checks quote syntax and row column counts, emitting clickable `(line, col)` diagnostics into the Diagnostics panel
+
 *(Tip: When you select text before running a transform command, the plugin operates only on your selection!)*
 
 ---
@@ -88,8 +101,9 @@ NotepadRS ships with two reference plugins under `plugins/`:
 ## Managing Plugins in the UI
 
 Open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`):
-- **Install Plugin Folder...**: Copy a local plugin folder (`plugin.toml` + `plugin.wasm`) into NotepadRS's plugin store, inspect its verification status and capability badges, and click **Approve & Enable** (or **Re-Approve & Pin** when updating an already-pinned plugin).
-- **Signed Registries tab**: Subscribe to remote HTTPS or air-gapped local signed plugin catalogs (see [[Signed Registries & Distribution|Signed-Registries-and-Distribution]]).
+- **Install Plugin Folder...**: Copy a local plugin folder (`plugin.toml` + `plugin.wasm`) into NotepadRS's plugin store, inspect its verification status and capability badges, and click **Approve & Enable**.
+- **Side-by-Side Upgrade Diff Viewer**: Whenever an already-pinned plugin changes on disk (`BINARY CHANGED`, `SIGNER KEY CHANGED`, or `CAPABILITY ESCALATION`), NotepadRS renders a **Side-by-Side Upgrade Diff (Pinned vs New)** comparing Version, SHA-256 hash, Signer Key (highlighted in red if changed), and `+ added` / `- removed` / `= unchanged` capabilities right above **Re-Approve & Pin**.
+- **Signed Registries tab**: Subscribe to remote HTTPS or air-gapped local signed plugin catalogs, check for updates across feeds, and review inline capability diffs before downloading (see [[Signed Registries & Distribution|Signed-Registries-and-Distribution]]).
 - **Enable / Disable / Revoke Trust**: Toggle approved plugins off temporarily or click **Revoke Trust** to remove their lockfile pin.
 - **Developer Mode (allow unsigned local WASM)**: Disabled by default. Enable it *only* when developing your own unsigned local `.wasm` plugins—every local unsigned plugin still requires explicit per-hash approval and re-approval whenever you recompile it.
 - **Safe Mode (`--safe-mode`)**: Launch `notepadrs --safe-mode` to block all plugin execution immediately without deleting any installed plugins.

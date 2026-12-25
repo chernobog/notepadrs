@@ -173,6 +173,12 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
             "",
             MenuAction::TrimTrailingWhitespace,
         ),
+        (
+            "Edit",
+            "Open Preferences...",
+            "Ctrl+,",
+            MenuAction::OpenPreferences,
+        ),
         ("Search", "Find...", "Ctrl+F", MenuAction::OpenFind),
         ("Search", "Replace...", "Ctrl+H", MenuAction::OpenReplace),
         (
@@ -193,6 +199,42 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
             "Go to Line...",
             "Ctrl+G",
             MenuAction::OpenGotoLine,
+        ),
+        (
+            "Search",
+            "Bookmark: Toggle Bookmark",
+            "Ctrl+F2",
+            MenuAction::ToggleBookmark,
+        ),
+        (
+            "Search",
+            "Bookmark: Next Bookmark",
+            "F2",
+            MenuAction::NextBookmark,
+        ),
+        (
+            "Search",
+            "Bookmark: Previous Bookmark",
+            "Shift+F2",
+            MenuAction::PrevBookmark,
+        ),
+        (
+            "Search",
+            "Bookmark: Copy Bookmarked Lines",
+            "",
+            MenuAction::CopyBookmarkedLines,
+        ),
+        (
+            "Search",
+            "Bookmark: Delete Bookmarked Lines",
+            "",
+            MenuAction::DeleteBookmarkedLines,
+        ),
+        (
+            "Search",
+            "Bookmark: Clear All Bookmarks",
+            "",
+            MenuAction::ClearBookmarks,
         ),
         (
             "View",

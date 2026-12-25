@@ -60,6 +60,56 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Atomically writes `data` to a user workspace file at `path` using a CSPRNG `create_new`
+/// sibling temp file, refusing to overwrite symlinks and preserving existing Unix file mode
+/// without changing the parent directory's permissions.
+pub fn atomic_write_regular_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing to overwrite symlink",
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "target is not a regular file",
+                ));
+            }
+            Some(meta.permissions())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    let tmp_path = unique_temp_path(path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 /// Atomically creates a brand-new private file (`0o600` on Unix) without following symlinks
 /// or overwriting an existing file (used for Ed25519 private key generation).
 pub fn create_new_private_file(path: &Path, data: &[u8]) -> io::Result<()> {

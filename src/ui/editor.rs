@@ -1,18 +1,18 @@
 use egui::text::{CCursor, CCursorRange};
-use egui::{Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, Stroke, TextBuffer, Ui, Vec2};
+use egui::{
+    Align2, Color32, FontFamily, FontId, Key, Modifiers, Pos2, Rect, Stroke, TextBuffer, Ui, Vec2,
+};
 
 use crate::document::{
-    auto_indent_newline, char_index_to_line_col, find_matching_bracket, indent_text, unindent_text,
-    Document,
+    auto_indent_newline, find_matching_bracket, indent_text, unindent_text, Document,
 };
 use crate::search::SearchMatch;
 use crate::syntax::SyntaxHighlighter;
 
-const TAB_WIDTH: usize = 4;
-
 pub struct EditorRenderResult {
     pub text_changed: bool,
     pub interacted: bool,
+    pub bookmark_toggled: bool,
 }
 
 /// Deterministic `egui::Id` for an editor pane's `TextEdit` widget.
@@ -26,18 +26,24 @@ pub fn show_editor(
     doc: &mut Document,
     highlighter: &mut SyntaxHighlighter,
     dark_mode: bool,
+    syntax_theme: &str,
+    font_family: FontFamily,
     word_wrap: bool,
     show_line_numbers: bool,
     font_size: f32,
+    tab_width: usize,
+    insert_spaces: bool,
     search_matches: &[SearchMatch],
     active_match: Option<usize>,
     pending_cursor_select: &mut Option<(usize, usize)>,
     ui: &mut Ui,
 ) -> EditorRenderResult {
     let edit_id = editor_widget_id(pane_id, doc.id);
+    let effective_tab_width = tab_width.clamp(1, 16);
 
     let mut text_changed = false;
     let mut interacted = false;
+    let mut bookmark_toggled = false;
 
     // Intercept Tab / Shift+Tab (block indent/unindent) and Enter (auto-indent) when this editor has focus.
     let has_focus = ui.memory(|mem| mem.has_focus(edit_id));
@@ -61,13 +67,19 @@ pub fn show_editor(
             .unwrap_or((doc.cursor_char_index, doc.cursor_char_index));
 
         if do_indent {
-            let (updated, new_range) = indent_text(&doc.content, active_range, TAB_WIDTH);
+            let (updated, new_range) = indent_text(
+                &doc.content,
+                active_range,
+                effective_tab_width,
+                insert_spaces,
+            );
             doc.apply_edit(updated, Some(new_range.1));
             *pending_cursor_select = Some(new_range);
             text_changed = true;
             interacted = true;
         } else if do_unindent {
-            let (updated, new_range) = unindent_text(&doc.content, active_range, TAB_WIDTH);
+            let (updated, new_range) =
+                unindent_text(&doc.content, active_range, effective_tab_width);
             if updated != doc.content {
                 doc.apply_edit(updated, Some(new_range.1));
                 *pending_cursor_select = Some(new_range);
@@ -75,7 +87,12 @@ pub fn show_editor(
             }
             interacted = true;
         } else if do_auto_enter {
-            let (updated, new_caret) = auto_indent_newline(&doc.content, active_range, TAB_WIDTH);
+            let (updated, new_caret) = auto_indent_newline(
+                &doc.content,
+                active_range,
+                effective_tab_width,
+                insert_spaces,
+            );
             doc.apply_edit(updated, Some(new_caret));
             *pending_cursor_select = Some((new_caret, new_caret));
             text_changed = true;
@@ -83,7 +100,7 @@ pub fn show_editor(
         }
     }
 
-    // Apply any pending programmatic cursor/selection jump (from Find, Undo/Redo, Indent, Diagnostics, or Go to Line).
+    // Apply any pending programmatic cursor/selection jump (from Find, Undo/Redo, Indent, Bookmarks, Diagnostics, or Go to Line).
     let mut scroll_to_cursor = false;
     if let Some((start_char, end_char)) = pending_cursor_select.take() {
         let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
@@ -100,10 +117,10 @@ pub fn show_editor(
         scroll_to_cursor = true;
     }
 
-    let line_count = doc.content.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_count = doc.line_count();
     let digits = line_count.to_string().len().max(3);
     let gutter_width = if show_line_numbers {
-        (digits as f32) * (font_size * 0.62) + 20.0
+        (digits as f32) * (font_size * 0.62) + 26.0
     } else {
         0.0
     };
@@ -133,10 +150,12 @@ pub fn show_editor(
     } else {
         Color32::from_rgb(226, 232, 242)
     };
+    let bookmark_color = Color32::from_rgb(76, 154, 240);
 
     let available_height = ui.available_height();
     let available_width = ui.available_width();
     let language = doc.language.clone();
+    let doc_revision = doc.revision;
     let bracket_pair = find_matching_bracket(&doc.content, doc.cursor_char_index);
 
     let scroll_area = if word_wrap {
@@ -159,7 +178,7 @@ pub fn show_editor(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
-                // Reserve gutter strip on the left; paint aligned line numbers after TextEdit lays out the galley.
+                // Reserve gutter strip on the left; paint aligned line numbers & bookmarks after TextEdit lays out the galley.
                 let gutter_left_x = ui.cursor().min.x;
                 if show_line_numbers {
                     ui.add_space(gutter_width);
@@ -171,10 +190,13 @@ pub fn show_editor(
                     } else {
                         f32::INFINITY
                     };
-                    let job = highlighter.layout_job(
+                    let job = highlighter.layout_job_with_options(
                         buf.as_str(),
+                        Some(doc_revision),
                         &language,
                         dark_mode,
+                        syntax_theme,
+                        font_family.clone(),
                         font_size,
                         effective_wrap,
                         search_matches,
@@ -186,7 +208,7 @@ pub fn show_editor(
 
                 let text_edit = egui::TextEdit::multiline(&mut doc.content)
                     .id(edit_id)
-                    .font(FontId::monospace(font_size))
+                    .font(FontId::new(font_size, font_family.clone()))
                     .code_editor()
                     .lock_focus(true)
                     .frame(egui::Frame::NONE)
@@ -206,6 +228,7 @@ pub fn show_editor(
                         doc.undo
                             .push_typing_snapshot(pre_edit_content, pre_edit_cursor);
                         doc.revision = doc.revision.wrapping_add(1);
+                        doc.sync_rope();
                     }
                     text_changed = true;
                 }
@@ -238,7 +261,7 @@ pub fn show_editor(
                     }
                 }
 
-                // Paint pixel-aligned line numbers in the reserved gutter column.
+                // Paint pixel-aligned line numbers + clickable bookmark indicators in the gutter.
                 if show_line_numbers {
                     let editor_rect = output.response.rect;
                     let gutter_rect = Rect::from_min_max(
@@ -251,6 +274,18 @@ pub fn show_editor(
                         ),
                     );
 
+                    // Detect primary click inside the gutter to toggle a line bookmark.
+                    let gutter_click_pos = ui.input(|i| {
+                        if i.pointer.primary_clicked() {
+                            i.pointer
+                                .interact_pos()
+                                .filter(|p| gutter_rect.contains(*p))
+                        } else {
+                            None
+                        }
+                    });
+                    let mut clicked_line: Option<usize> = None;
+
                     let painter = ui.painter();
                     painter.rect_filled(gutter_rect, 0.0, gutter_bg);
                     painter.line_segment(
@@ -261,8 +296,7 @@ pub fn show_editor(
                         Stroke::new(1.0, gutter_border),
                     );
 
-                    let (active_line, _) =
-                        char_index_to_line_col(&doc.content, doc.cursor_char_index);
+                    let (active_line, _) = doc.char_to_line_col(doc.cursor_char_index);
                     let gutter_font = FontId::monospace((font_size * 0.92).max(10.0));
                     let clip_min_y = viewport_clip.top() - font_size * 2.0;
                     let clip_max_y = viewport_clip.bottom() + font_size * 2.0;
@@ -278,6 +312,12 @@ pub fn show_editor(
                             && row_y + row_h >= clip_min_y
                             && row_y <= clip_max_y
                         {
+                            if let Some(pos) = gutter_click_pos {
+                                if pos.y >= row_y && pos.y < row_y + row_h {
+                                    clicked_line = Some(logical_line);
+                                }
+                            }
+
                             let is_active = logical_line == active_line;
                             if is_active {
                                 let hi_rect = Rect::from_min_max(
@@ -287,8 +327,16 @@ pub fn show_editor(
                                 painter.rect_filled(hi_rect, 0.0, gutter_active_bg);
                             }
 
+                            // Notepad++-style blue circle marker for bookmarked lines.
+                            if doc.bookmarks.contains(&logical_line) {
+                                let center =
+                                    Pos2::new(gutter_rect.left() + 8.0, row_y + row_h * 0.5);
+                                let radius = (font_size * 0.28).clamp(3.2, 5.2);
+                                painter.circle_filled(center, radius, bookmark_color);
+                            }
+
                             let text_pos =
-                                Pos2::new(gutter_rect.right() - 8.0, row_y + row_h * 0.5);
+                                Pos2::new(gutter_rect.right() - 7.0, row_y + row_h * 0.5);
                             painter.text(
                                 text_pos,
                                 Align2::RIGHT_CENTER,
@@ -309,6 +357,12 @@ pub fn show_editor(
                             is_first_row_of_line = false;
                         }
                     }
+
+                    if let Some(line) = clicked_line {
+                        doc.toggle_bookmark(line);
+                        bookmark_toggled = true;
+                        interacted = true;
+                    }
                 }
             });
         });
@@ -316,5 +370,6 @@ pub fn show_editor(
     EditorRenderResult {
         text_changed,
         interacted,
+        bookmark_toggled,
     }
 }

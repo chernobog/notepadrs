@@ -24,9 +24,13 @@ build_plugin() {
 
 build_plugin "text-tools" "notepadrs_text_tools"
 build_plugin "json-base64-tools" "notepadrs_json_base64_tools"
+build_plugin "hash-uuid-tools" "notepadrs_hash_uuid_tools"
+build_plugin "markdown-csv-tools" "notepadrs_markdown_csv_tools"
 
 echo ""
 echo "Done! Sign plugins before distributing with:"
 echo "  cargo run --bin notepadrs-plugin-sign -- keygen my-plugin.key"
 echo "  cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools my-plugin.key"
 echo "  cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools my-plugin.key"
+echo "  cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/hash-uuid-tools my-plugin.key"
+echo "  cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/markdown-csv-tools my-plugin.key"

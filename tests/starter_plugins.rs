@@ -220,4 +220,213 @@ fn starter_wasm_plugins_execute_end_to_end_when_built() {
         .unwrap();
     assert_eq!(diag.diagnostics.len(), 1);
     assert_eq!(diag.diagnostics[0].severity, DiagnosticSeverity::Info);
+
+    // 5. Hash, UUID & Encoding Tools (zero-dependency WASM)
+    let hash_tools_dir = manifest_dir.join("plugins/dist/hash-uuid-tools");
+    let md_csv_tools_dir = manifest_dir.join("plugins/dist/markdown-csv-tools");
+    if !hash_tools_dir.join("plugin.wasm").is_file()
+        || !md_csv_tools_dir.join("plugin.wasm").is_file()
+    {
+        return;
+    }
+
+    let tmp2 = tempdir().unwrap();
+    let mut mgr2 = PluginManager::with_root(tmp2.path().join("data2"), false);
+    mgr2.set_developer_mode(true);
+    let hash_id = mgr2.install_from_folder(&hash_tools_dir).unwrap();
+    let md_id = mgr2.install_from_folder(&md_csv_tools_dir).unwrap();
+    mgr2.approve_plugin(&hash_id).unwrap();
+    mgr2.approve_plugin(&md_id).unwrap();
+
+    // FIPS 180-4 SHA-256 test vector for "abc"
+    let sha_out = mgr2
+        .run_command(
+            &hash_id,
+            "sha256",
+            &PluginInput {
+                document_text: "abc".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        sha_out.replacement.unwrap().1,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    // FNV-1a 64-bit empty offset basis & "hello"
+    let fnv_out = mgr2
+        .run_command(
+            &hash_id,
+            "fnv1a_64",
+            &PluginInput {
+                document_text: "hello".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(fnv_out.replacement.unwrap().1, "a430d84680aabd0b");
+
+    // RFC 4122 UUIDv5 (DNS namespace) canonical vector for "python.org"
+    let uuid_out = mgr2
+        .run_command(
+            &hash_id,
+            "uuid_v5",
+            &PluginInput {
+                document_text: "python.org".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        uuid_out.replacement.unwrap().1,
+        "886313e1-3b8a-5372-9b90-0c9aee199e5d"
+    );
+
+    // Hex encode & decode round-trip
+    let hex_enc = mgr2
+        .run_command(
+            &hash_id,
+            "hex_encode",
+            &PluginInput {
+                document_text: "Rust!".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert_eq!(hex_enc, "5275737421");
+    let hex_dec = mgr2
+        .run_command(
+            &hash_id,
+            "hex_decode",
+            &PluginInput {
+                document_text: hex_enc,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert_eq!(hex_dec, "Rust!");
+
+    // URL percent-encode & decode round-trip
+    let url_enc = mgr2
+        .run_command(
+            &hash_id,
+            "url_encode",
+            &PluginInput {
+                document_text: "a b/c?d=1&e=2".to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert_eq!(url_enc, "a%20b%2Fc%3Fd%3D1%26e%3D2");
+    let url_dec = mgr2
+        .run_command(
+            &hash_id,
+            "url_decode",
+            &PluginInput {
+                document_text: url_enc,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert_eq!(url_dec, "a b/c?d=1&e=2");
+
+    // 6. Markdown & CSV Tools (zero-dependency WASM + clickable diagnostics)
+    let md_sample = "# Intro\n```bash\n# ignored comment\n```\n## Details\n## Details\n";
+    let toc_out = mgr2
+        .run_command(
+            &md_id,
+            "md_toc",
+            &PluginInput {
+                document_text: md_sample.to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert!(toc_out.contains("- [Intro](#intro)"));
+    assert!(toc_out.contains("  - [Details](#details)"));
+    assert!(toc_out.contains("  - [Details](#details-1)"));
+    assert!(!toc_out.contains("ignored comment](#"));
+
+    let raw_table = "| Name | Score |\n|---|---:|\n| Alice | 100 |\n| Bob | 7 |\n";
+    let aligned_table = mgr2
+        .run_command(
+            &md_id,
+            "md_format_tables",
+            &PluginInput {
+                document_text: raw_table.to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert!(aligned_table.contains("| Alice |   100 |"));
+    assert!(aligned_table.contains("| Bob   |     7 |"));
+
+    let csv_ok = "name,role,note\nAlice,Admin,\"hello, world\"\nBob,User,ok\n";
+    let csv_md = mgr2
+        .run_command(
+            &md_id,
+            "csv_to_md",
+            &PluginInput {
+                document_text: csv_ok.to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .replacement
+        .unwrap()
+        .1;
+    assert!(csv_md.contains("| Alice | Admin | hello, world |"));
+
+    let csv_valid_diag = mgr2
+        .run_command(
+            &md_id,
+            "csv_validate",
+            &PluginInput {
+                document_text: csv_ok.to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(csv_valid_diag.diagnostics.len(), 1);
+    assert_eq!(
+        csv_valid_diag.diagnostics[0].severity,
+        DiagnosticSeverity::Info
+    );
+
+    let csv_bad = "a,b,c\n1,2,3\nonly_two,cols\n";
+    let csv_bad_diag = mgr2
+        .run_command(
+            &md_id,
+            "csv_validate",
+            &PluginInput {
+                document_text: csv_bad.to_owned(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(csv_bad_diag.diagnostics.len(), 1);
+    assert_eq!(
+        csv_bad_diag.diagnostics[0].severity,
+        DiagnosticSeverity::Error
+    );
+    assert_eq!(csv_bad_diag.diagnostics[0].line, 3);
 }

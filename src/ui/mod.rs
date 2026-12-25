@@ -5,6 +5,7 @@ pub mod find_bar;
 pub mod markdown_preview;
 pub mod menu_bar;
 pub mod plugin_manager;
+pub mod preferences;
 pub mod quick_switcher;
 pub mod search_results;
 pub mod sidebar;
@@ -22,6 +23,7 @@ use crate::document::{
     char_index_to_line_col, char_to_byte_index, line_to_char_index, DiskFingerprint, Document,
     LineEnding, TextEncoding,
 };
+use crate::ipc::SingleInstanceServer;
 use crate::plugins::manager::PluginManager;
 use crate::plugins::registry::{
     fetch_and_verify_registry_plugin, fetch_verified_registry_index, now_unix_secs,
@@ -31,8 +33,8 @@ use crate::plugins::runtime::{
     execute_wasm_command, DocumentMetadata, OutputTarget, PluginInput, PluginOutput,
 };
 use crate::search::{
-    find_all, next_match_index, replace_all, replace_match, search_in_files, search_open_tabs,
-    FileSearchHit, FindInFilesOptions, SearchTarget,
+    find_all, next_match_index, replace_all, replace_in_files, replace_match, search_in_files,
+    search_open_tabs, FileSearchHit, FindInFilesOptions, SearchTarget,
 };
 use crate::session::{AppSettings, SessionStore};
 use crate::syntax::SyntaxHighlighter;
@@ -48,6 +50,7 @@ use menu_bar::{show_menu_bar, MenuAction};
 use plugin_manager::{
     show_plugin_manager, PluginManagerAction, PluginManagerTab, PluginManagerUiState,
 };
+use preferences::show_preferences_modal;
 use quick_switcher::{show_quick_switcher, QuickSwitchAction, QuickSwitcherState};
 use search_results::{
     show_search_results_panel, MultiSearchScope, SearchResultsAction, SearchResultsState,
@@ -62,6 +65,7 @@ const DEFAULT_FONT_SIZE: f32 = 14.0;
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(1200);
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const DISK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const IPC_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Results delivered from non-blocking worker threads (WASM plugin runs & registry fetches).
 enum BgTaskResult {
@@ -105,6 +109,7 @@ pub struct NotepadRsApp {
 
     bg_tx: mpsc::Sender<BgTaskResult>,
     bg_rx: mpsc::Receiver<BgTaskResult>,
+    ipc_server: Option<SingleInstanceServer>,
     plugin_running: bool,
     last_disk_check: Instant,
     session_dirty: bool,
@@ -114,6 +119,7 @@ pub struct NotepadRsApp {
     goto_line_open: bool,
     goto_line_input: String,
     focus_goto_input: bool,
+    preferences_open: bool,
     close_confirm_tab: Option<usize>,
     status_notice: Option<(String, Instant)>,
     last_window_title: String,
@@ -192,6 +198,7 @@ impl NotepadRsApp {
             plugin_manager_ui: PluginManagerUiState::default(),
             bg_tx,
             bg_rx,
+            ipc_server: None,
             plugin_running: false,
             last_disk_check: Instant::now(),
             session_dirty: false,
@@ -201,6 +208,7 @@ impl NotepadRsApp {
             goto_line_open: false,
             goto_line_input: String::new(),
             focus_goto_input: false,
+            preferences_open: false,
             close_confirm_tab: None,
             status_notice: None,
             last_window_title: String::new(),
@@ -216,6 +224,33 @@ impl NotepadRsApp {
         }
 
         app
+    }
+
+    /// Attaches the primary-instance IPC server so secondary launches forward paths here.
+    pub fn set_ipc_server(&mut self, server: SingleInstanceServer) {
+        self.ipc_server = Some(server);
+    }
+
+    fn poll_ipc_requests(&mut self, ctx: &egui::Context) {
+        let mut incoming: Vec<Vec<PathBuf>> = Vec::new();
+        if let Some(ref server) = self.ipc_server {
+            while let Ok(paths) = server.rx.try_recv() {
+                incoming.push(paths);
+            }
+        }
+        if incoming.is_empty() {
+            return;
+        }
+        for batch in incoming {
+            for path in batch {
+                if path.is_dir() {
+                    self.set_workspace_folder(path);
+                } else {
+                    self.open_path(path);
+                }
+            }
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     fn build_plugin_input_for(&self, doc_idx: usize) -> (PluginInput, Option<(usize, usize)>) {
@@ -907,6 +942,7 @@ impl NotepadRsApp {
     }
 
     pub fn run_multi_search(&mut self) {
+        self.search_results.replace_preview = None;
         let report = match self.search_results.scope {
             MultiSearchScope::OpenTabs => {
                 search_open_tabs(&self.documents, &self.search_results.options)
@@ -923,6 +959,169 @@ impl NotepadRsApp {
             }
         };
         self.search_results.report = Some(report);
+    }
+
+    pub fn replace_in_open_tabs(&mut self) {
+        let opts = self.search_results.options.clone();
+        if opts.query.is_empty() {
+            return;
+        }
+        let mut tabs_modified = 0usize;
+        let mut total_replacements = 0usize;
+        for doc in &mut self.documents {
+            match replace_all(&doc.content, &opts) {
+                Ok((updated, count)) if count > 0 => {
+                    doc.apply_edit(updated, None);
+                    tabs_modified += 1;
+                    total_replacements += count;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.set_notice(format!("Replace in Open Tabs error: {err}"));
+                    return;
+                }
+            }
+        }
+        if total_replacements > 0 {
+            self.mark_session_dirty();
+            self.refresh_search();
+            self.run_multi_search();
+        }
+        self.set_notice(format!(
+            "Replaced {total_replacements} occurrence(s) across {tabs_modified} open tab(s)"
+        ));
+    }
+
+    fn build_find_in_files_options(&self) -> FindInFilesOptions {
+        FindInFilesOptions {
+            search: self.search_results.options.clone(),
+            directory: PathBuf::from(self.search_results.directory_input.trim()),
+            file_filter: self.search_results.file_filter.clone(),
+            ..Default::default()
+        }
+    }
+
+    pub fn preview_replace_in_files(&mut self) {
+        let opts = self.build_find_in_files_options();
+        let preview = replace_in_files(&opts, true);
+        if let Some(ref err) = preview.error {
+            self.set_notice(format!("Replace preview error: {err}"));
+        } else {
+            self.set_notice(format!(
+                "Preview: {} occurrence(s) in {} file(s) — click Confirm to apply",
+                preview.total_replacements, preview.files_modified
+            ));
+        }
+        self.search_results.replace_preview = Some(preview);
+    }
+
+    pub fn confirm_replace_in_files(&mut self) {
+        let opts = self.build_find_in_files_options();
+        let report = replace_in_files(&opts, false);
+        self.search_results.replace_preview = None;
+
+        if let Some(ref err) = report.error {
+            self.set_notice(format!("Replace in Files error: {err}"));
+            return;
+        }
+
+        // Sync any open clean tabs whose backing files were just modified on disk.
+        let modified_canon: Vec<PathBuf> = report
+            .modified_paths
+            .iter()
+            .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+            .collect();
+        for doc in &mut self.documents {
+            if let Some(ref doc_path) = doc.path {
+                let canon = doc_path.canonicalize().unwrap_or_else(|_| doc_path.clone());
+                if modified_canon.contains(&canon) {
+                    if !doc.is_dirty {
+                        let _ = doc.reload_from_disk();
+                    } else {
+                        doc.externally_modified = true;
+                    }
+                }
+            }
+        }
+
+        self.run_multi_search();
+        self.refresh_search();
+        if report.write_errors.is_empty() {
+            self.set_notice(format!(
+                "Replaced {} occurrence(s) in {} file(s) on disk",
+                report.total_replacements, report.files_modified
+            ));
+        } else {
+            self.set_notice(format!(
+                "Replaced {} occurrence(s) in {} file(s); {} write error(s)",
+                report.total_replacements,
+                report.files_modified,
+                report.write_errors.len()
+            ));
+        }
+    }
+
+    fn toggle_bookmark_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        let (line, _) =
+            self.documents[focused].char_to_line_col(self.documents[focused].cursor_char_index);
+        let added = self.documents[focused].toggle_bookmark(line);
+        self.mark_session_dirty();
+        self.set_notice(if added {
+            format!("Bookmarked line {line}")
+        } else {
+            format!("Removed bookmark on line {line}")
+        });
+    }
+
+    fn jump_bookmark(&mut self, forward: bool) {
+        let focused = self.focused_doc_idx();
+        let (cur_line, _) =
+            self.documents[focused].char_to_line_col(self.documents[focused].cursor_char_index);
+        let target = if forward {
+            self.documents[focused].next_bookmark(cur_line)
+        } else {
+            self.documents[focused].prev_bookmark(cur_line)
+        };
+        if let Some(line) = target {
+            let char_idx = self.documents[focused].line_to_char(line);
+            self.set_pending_cursor_for_focused_pane((char_idx, char_idx));
+        } else {
+            self.set_notice("No bookmarks in current tab");
+        }
+    }
+
+    fn copy_bookmarked_lines(&mut self, ctx: &egui::Context) {
+        let focused = self.focused_doc_idx();
+        if let Some(text) = self.documents[focused].bookmarked_lines_text() {
+            let count = self.documents[focused].bookmarks.len();
+            ctx.copy_text(text);
+            self.set_notice(format!("Copied {count} bookmarked line(s) to clipboard"));
+        } else {
+            self.set_notice("No bookmarked lines to copy");
+        }
+    }
+
+    fn delete_bookmarked_lines(&mut self) {
+        let focused = self.focused_doc_idx();
+        let removed = self.documents[focused].delete_bookmarked_lines();
+        if removed > 0 {
+            self.mark_session_dirty();
+            self.refresh_search();
+            self.set_notice(format!("Deleted {removed} bookmarked line(s)"));
+        } else {
+            self.set_notice("No bookmarked lines to delete");
+        }
+    }
+
+    fn clear_bookmarks_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        let count = self.documents[focused].bookmarks.len();
+        self.documents[focused].clear_bookmarks();
+        if count > 0 {
+            self.mark_session_dirty();
+            self.set_notice(format!("Cleared {count} bookmark(s)"));
+        }
     }
 
     pub fn open_search_hit(&mut self, hit: FileSearchHit) {
@@ -1247,11 +1446,21 @@ impl NotepadRsApp {
             if i.consume_key(cmd_shift, Key::X) {
                 actions.push(MenuAction::OpenPluginManager);
             }
+            if i.consume_key(cmd, Key::Comma) {
+                actions.push(MenuAction::OpenPreferences);
+            }
             if i.consume_key(cmd, Key::G) {
                 actions.push(MenuAction::OpenGotoLine);
             }
             if i.consume_key(cmd, Key::D) {
                 actions.push(MenuAction::DuplicateCurrentLine);
+            }
+            if i.consume_key(cmd, Key::F2) {
+                actions.push(MenuAction::ToggleBookmark);
+            } else if i.consume_key(Modifiers::SHIFT, Key::F2) {
+                actions.push(MenuAction::PrevBookmark);
+            } else if i.consume_key(Modifiers::NONE, Key::F2) {
+                actions.push(MenuAction::NextBookmark);
             }
             if i.consume_key(Modifiers::SHIFT, Key::F3) {
                 actions.push(MenuAction::FindPrev);
@@ -1297,6 +1506,8 @@ impl NotepadRsApp {
                 self.command_palette.open = false;
             } else if self.quick_switcher.open {
                 self.quick_switcher.open = false;
+            } else if self.preferences_open {
+                self.preferences_open = false;
             } else if self.plugin_manager_ui.open {
                 self.plugin_manager_ui.open = false;
             } else if self.goto_line_open {
@@ -1358,12 +1569,21 @@ impl NotepadRsApp {
             MenuAction::Redo => self.redo_active(),
             MenuAction::TrimTrailingWhitespace => self.trim_trailing_whitespace(),
             MenuAction::DuplicateCurrentLine => self.duplicate_current_line(),
+            MenuAction::OpenPreferences => {
+                self.preferences_open = true;
+            }
             MenuAction::OpenFind => self.open_find_panel(false),
             MenuAction::OpenReplace => self.open_find_panel(true),
             MenuAction::FindNext => self.find_step(true),
             MenuAction::FindPrev => self.find_step(false),
             MenuAction::FindInOpenTabs => self.open_multi_search_panel(MultiSearchScope::OpenTabs),
             MenuAction::FindInFiles => self.open_multi_search_panel(MultiSearchScope::Directory),
+            MenuAction::ToggleBookmark => self.toggle_bookmark_active(),
+            MenuAction::NextBookmark => self.jump_bookmark(true),
+            MenuAction::PrevBookmark => self.jump_bookmark(false),
+            MenuAction::CopyBookmarkedLines => self.copy_bookmarked_lines(ctx),
+            MenuAction::DeleteBookmarkedLines => self.delete_bookmarked_lines(),
+            MenuAction::ClearBookmarks => self.clear_bookmarks_active(),
             MenuAction::OpenQuickSwitcher => self.open_quick_switcher(),
             MenuAction::OpenCommandPalette => self.open_command_palette(),
             MenuAction::OpenGotoLine => {
@@ -1531,6 +1751,7 @@ impl eframe::App for NotepadRsApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
+        self.poll_ipc_requests(&ctx);
         self.poll_background_tasks();
         self.maybe_poll_external_disk_changes();
         self.sync_theme_and_title(&ctx);
@@ -1740,6 +1961,9 @@ impl eframe::App for NotepadRsApp {
             if let Some(action) = search_action {
                 match action {
                     SearchResultsAction::RunSearch => self.run_multi_search(),
+                    SearchResultsAction::ReplaceInOpenTabs => self.replace_in_open_tabs(),
+                    SearchResultsAction::PreviewReplaceInFiles => self.preview_replace_in_files(),
+                    SearchResultsAction::ConfirmReplaceInFiles => self.confirm_replace_in_files(),
                     SearchResultsAction::PickDirectory => {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.search_results.directory_input = dir.display().to_string();
@@ -1851,9 +2075,13 @@ impl eframe::App for NotepadRsApp {
 
         // 8. Right Split View Editor Pane (optional)
         let dark_mode = self.settings.dark_mode;
+        let syntax_theme = self.settings.syntax_theme.clone();
+        let font_family = self.settings.font_family.to_egui();
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
         let font_size = self.settings.font_size;
+        let tab_width = self.settings.tab_width;
+        let insert_spaces = self.settings.insert_spaces;
         let matches: Vec<_> = if self.find_state.open {
             self.find_state.result.matches.clone()
         } else {
@@ -1946,9 +2174,13 @@ impl eframe::App for NotepadRsApp {
                         doc,
                         &mut self.highlighter,
                         dark_mode,
+                        &syntax_theme,
+                        font_family.clone(),
                         word_wrap,
                         show_line_numbers,
                         font_size,
+                        tab_width,
+                        insert_spaces,
                         right_matches,
                         right_active_match,
                         &mut self.pending_right_cursor,
@@ -1959,6 +2191,9 @@ impl eframe::App for NotepadRsApp {
 
             if right_res.interacted {
                 self.active_pane = EditorPane::Right;
+            }
+            if right_res.bookmark_toggled {
+                self.mark_session_dirty();
             }
             if right_res.text_changed {
                 self.documents[right_idx].is_dirty = true;
@@ -1994,9 +2229,13 @@ impl eframe::App for NotepadRsApp {
                     doc,
                     &mut self.highlighter,
                     dark_mode,
+                    &syntax_theme,
+                    font_family,
                     word_wrap,
                     show_line_numbers,
                     font_size,
+                    tab_width,
+                    insert_spaces,
                     left_matches,
                     left_active_match,
                     &mut self.pending_left_cursor,
@@ -2007,6 +2246,9 @@ impl eframe::App for NotepadRsApp {
 
         if editor_res.interacted {
             self.active_pane = EditorPane::Left;
+        }
+        if editor_res.bookmark_toggled {
+            self.mark_session_dirty();
         }
         if editor_res.text_changed {
             self.documents[self.active_tab].is_dirty = true;
@@ -2106,12 +2348,21 @@ impl eframe::App for NotepadRsApp {
                 }
             }
         }
+        if self.preferences_open {
+            let themes = self.highlighter.themes();
+            if show_preferences_modal(&mut self.preferences_open, &mut self.settings, themes, &ctx)
+            {
+                self.mark_session_dirty();
+            }
+        }
         self.show_goto_line_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
 
-        // Request gentle wake-ups for pending autosaves, running background workers, or disk checks.
+        // Request gentle wake-ups for pending autosaves, running background workers, IPC, or disk checks.
         if self.plugin_running || self.plugin_manager_ui.busy_status.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.ipc_server.is_some() {
+            ctx.request_repaint_after(IPC_POLL_INTERVAL);
         } else if self.session_dirty {
             ctx.request_repaint_after(SESSION_DEBOUNCE);
         } else if self.documents.iter().any(|d| d.path.is_some()) {

@@ -1,10 +1,11 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use encoding_rs::{UTF_16BE, UTF_16LE, WINDOWS_1252};
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 
 const MAX_UNDO_ENTRIES: usize = 200;
@@ -265,6 +266,10 @@ pub struct Document {
     pub undo: UndoHistory,
     pub disk_fingerprint: Option<DiskFingerprint>,
     pub externally_modified: bool,
+    /// 1-based bookmarked line numbers (Notepad++ `Ctrl+F2` / `F2`).
+    pub bookmarks: BTreeSet<usize>,
+    rope: Rope,
+    rope_revision: u64,
 }
 
 impl Document {
@@ -285,6 +290,47 @@ impl Document {
             undo: UndoHistory::default(),
             disk_fingerprint: None,
             externally_modified: false,
+            bookmarks: BTreeSet::new(),
+            rope: Rope::new(),
+            rope_revision: 0,
+        }
+    }
+
+    /// Constructs a `Document` restored from `session.json` with a synchronized `Rope` index.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_restored(
+        id: u64,
+        title: String,
+        path: Option<PathBuf>,
+        content: String,
+        is_dirty: bool,
+        line_ending: LineEnding,
+        encoding: TextEncoding,
+        language: String,
+        cursor_char_index: usize,
+        disk_fingerprint: Option<DiskFingerprint>,
+        bookmarks: BTreeSet<usize>,
+    ) -> Self {
+        let rope = Rope::from_str(&content);
+        let char_len = rope.len_chars();
+        Self {
+            id,
+            title,
+            path,
+            content,
+            is_dirty,
+            line_ending,
+            encoding,
+            language,
+            cursor_char_index: cursor_char_index.min(char_len),
+            selection_char_range: None,
+            revision: 0,
+            undo: UndoHistory::default(),
+            disk_fingerprint,
+            externally_modified: false,
+            bookmarks,
+            rope,
+            rope_revision: 0,
         }
     }
 
@@ -320,6 +366,7 @@ impl Document {
 
         let disk_fingerprint = DiskFingerprint::read(&path);
         let (content, encoding, line_ending) = decode_bytes(&bytes);
+        let rope = Rope::from_str(&content);
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -340,7 +387,64 @@ impl Document {
             undo: UndoHistory::default(),
             disk_fingerprint,
             externally_modified: false,
+            bookmarks: BTreeSet::new(),
+            rope,
+            rope_revision: 0,
         })
+    }
+
+    /// Synchronizes the internal `ropey::Rope` line/character index after `content` changes.
+    pub fn sync_rope(&mut self) {
+        if self.rope_revision != self.revision || self.rope.len_bytes() != self.content.len() {
+            self.rope = Rope::from_str(&self.content);
+            self.rope_revision = self.revision;
+        }
+    }
+
+    fn rope_is_current(&self) -> bool {
+        self.rope_revision == self.revision && self.rope.len_bytes() == self.content.len()
+    }
+
+    /// Fast O(1) line count via the synchronized `Rope` index.
+    pub fn line_count(&self) -> usize {
+        if self.rope_is_current() {
+            self.rope.len_lines().max(1)
+        } else {
+            self.content.bytes().filter(|&b| b == b'\n').count() + 1
+        }
+    }
+
+    /// Fast O(1) character count via the synchronized `Rope` index.
+    pub fn char_count(&self) -> usize {
+        if self.rope_is_current() {
+            self.rope.len_chars()
+        } else {
+            self.content.chars().count()
+        }
+    }
+
+    /// Fast O(log N) conversion from a 0-based char offset to 1-based `(line, col)`.
+    pub fn char_to_line_col(&self, char_idx: usize) -> (usize, usize) {
+        if self.rope_is_current() {
+            let clamped = char_idx.min(self.rope.len_chars());
+            let line_0 = self.rope.char_to_line(clamped);
+            let line_start = self.rope.line_to_char(line_0);
+            (line_0 + 1, clamped.saturating_sub(line_start) + 1)
+        } else {
+            char_index_to_line_col(&self.content, char_idx)
+        }
+    }
+
+    /// Fast O(log N) conversion from a 1-based line number to its starting 0-based char offset.
+    pub fn line_to_char(&self, line_1based: usize) -> usize {
+        if self.rope_is_current() {
+            let line_0 = line_1based
+                .saturating_sub(1)
+                .min(self.rope.len_lines().saturating_sub(1));
+            self.rope.line_to_char(line_0)
+        } else {
+            line_to_char_index(&self.content, line_1based)
+        }
     }
 
     /// Saves the document to its current path (or a new path for Save As).
@@ -374,9 +478,12 @@ impl Document {
         self.disk_fingerprint = fresh.disk_fingerprint;
         self.is_dirty = false;
         self.externally_modified = false;
-        self.cursor_char_index = self.cursor_char_index.min(self.content.chars().count());
         self.selection_char_range = None;
         self.revision = self.revision.wrapping_add(1);
+        self.sync_rope();
+        self.cursor_char_index = self.cursor_char_index.min(self.char_count());
+        let max_line = self.line_count();
+        self.bookmarks.retain(|&l| l >= 1 && l <= max_line);
         Ok(())
     }
 
@@ -402,13 +509,17 @@ impl Document {
         self.undo
             .push_snapshot(self.content.clone(), self.cursor_char_index);
         self.content = new_content;
-        if let Some(c) = new_cursor {
-            self.cursor_char_index = c.min(self.content.chars().count());
-        } else {
-            self.cursor_char_index = self.cursor_char_index.min(self.content.chars().count());
-        }
         self.is_dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.sync_rope();
+        let total_chars = self.char_count();
+        if let Some(c) = new_cursor {
+            self.cursor_char_index = c.min(total_chars);
+        } else {
+            self.cursor_char_index = self.cursor_char_index.min(total_chars);
+        }
+        let max_line = self.line_count();
+        self.bookmarks.retain(|&l| l >= 1 && l <= max_line);
     }
 
     /// Undoes the most recent edit, returning the restored caret position.
@@ -419,6 +530,9 @@ impl Document {
         self.selection_char_range = None;
         self.is_dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.sync_rope();
+        let max_line = self.line_count();
+        self.bookmarks.retain(|&l| l >= 1 && l <= max_line);
         Some(caret)
     }
 
@@ -430,7 +544,92 @@ impl Document {
         self.selection_char_range = None;
         self.is_dirty = true;
         self.revision = self.revision.wrapping_add(1);
+        self.sync_rope();
+        let max_line = self.line_count();
+        self.bookmarks.retain(|&l| l >= 1 && l <= max_line);
         Some(caret)
+    }
+
+    /// Toggles a classic Notepad++ bookmark on a 1-based line number. Returns `true` if now bookmarked.
+    pub fn toggle_bookmark(&mut self, line_1based: usize) -> bool {
+        let line = line_1based.clamp(1, self.line_count());
+        if self.bookmarks.contains(&line) {
+            self.bookmarks.remove(&line);
+            false
+        } else {
+            self.bookmarks.insert(line);
+            true
+        }
+    }
+
+    /// Returns the next bookmarked 1-based line after `current_line`, wrapping to the first bookmark.
+    pub fn next_bookmark(&self, current_line: usize) -> Option<usize> {
+        self.bookmarks
+            .range((current_line.saturating_add(1))..)
+            .next()
+            .copied()
+            .or_else(|| self.bookmarks.iter().next().copied())
+    }
+
+    /// Returns the previous bookmarked 1-based line before `current_line`, wrapping to the last bookmark.
+    pub fn prev_bookmark(&self, current_line: usize) -> Option<usize> {
+        if current_line > 1 {
+            if let Some(&prev) = self.bookmarks.range(..current_line).next_back() {
+                return Some(prev);
+            }
+        }
+        self.bookmarks.iter().next_back().copied()
+    }
+
+    /// Collects all bookmarked lines joined with `\n` (for "Copy Bookmarked Lines").
+    pub fn bookmarked_lines_text(&self) -> Option<String> {
+        if self.bookmarks.is_empty() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (idx, line) in self.content.split('\n').enumerate() {
+            if self.bookmarks.contains(&(idx + 1)) {
+                out.push(line);
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out.join("\n"))
+        }
+    }
+
+    /// Deletes all bookmarked lines (undoable via `apply_edit`) and clears bookmarks.
+    /// Returns the number of lines deleted.
+    pub fn delete_bookmarked_lines(&mut self) -> usize {
+        if self.bookmarks.is_empty() {
+            return 0;
+        }
+        let mut removed = 0usize;
+        let kept: Vec<&str> = self
+            .content
+            .split('\n')
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                if self.bookmarks.contains(&(idx + 1)) {
+                    removed += 1;
+                    None
+                } else {
+                    Some(line)
+                }
+            })
+            .collect();
+        if removed == 0 {
+            return 0;
+        }
+        let updated = kept.join("\n");
+        self.bookmarks.clear();
+        self.apply_edit(updated, None);
+        removed
+    }
+
+    pub fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
     }
 
     /// Whether this tab should be backed up to the session directory.
@@ -439,21 +638,33 @@ impl Document {
         self.is_dirty || (self.path.is_none() && !self.content.is_empty())
     }
 
-    /// Computes live stats for the status bar.
+    /// Computes live stats for the status bar using the O(log N) Rope index for huge files.
     pub fn stats(&self) -> DocumentStats {
-        let char_count = self.content.chars().count();
-        let line_count = self.content.bytes().filter(|&b| b == b'\n').count() + 1;
-        let word_count = self.content.split_whitespace().count();
-        let (cursor_line, cursor_col) =
-            char_index_to_line_col(&self.content, self.cursor_char_index);
+        let char_count = self.char_count();
+        let line_count = self.line_count();
+        // Avoid scanning tens of megabytes per frame for word count on huge log files.
+        let word_count = if self.content.len() <= 2 * 1024 * 1024 {
+            self.content.split_whitespace().count()
+        } else {
+            0
+        };
+        let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor_char_index);
 
         let (selected_chars, selected_lines) = match self.selection_char_range {
             Some((start, end)) if end > start => {
-                let b_start = char_to_byte_index(&self.content, start);
-                let b_end = char_to_byte_index(&self.content, end);
-                let slice = &self.content[b_start..b_end];
-                let lines = slice.bytes().filter(|&b| b == b'\n').count() + 1;
-                (end - start, lines)
+                if self.rope_is_current() {
+                    let s = start.min(char_count);
+                    let e = end.min(char_count);
+                    let start_line = self.rope.char_to_line(s);
+                    let end_line = self.rope.char_to_line(e);
+                    (e.saturating_sub(s), end_line.saturating_sub(start_line) + 1)
+                } else {
+                    let b_start = char_to_byte_index(&self.content, start);
+                    let b_end = char_to_byte_index(&self.content, end);
+                    let slice = &self.content[b_start..b_end];
+                    let lines = slice.bytes().filter(|&b| b == b'\n').count() + 1;
+                    (end - start, lines)
+                }
             }
             _ => (0, 0),
         };
@@ -478,14 +689,20 @@ impl Document {
     }
 }
 
-/// Indents either a single caret position (inserting `tab_width` spaces) or every line
-/// spanned by `(start_char, end_char)` when a selection is active.
+/// Indents either a single caret position or every line spanned by `(start_char, end_char)`
+/// using either `tab_width` spaces (`insert_spaces = true`) or a hard `\t` (`insert_spaces = false`).
 pub fn indent_text(
     text: &str,
     range: (usize, usize),
     tab_width: usize,
+    insert_spaces: bool,
 ) -> (String, (usize, usize)) {
-    let indent = " ".repeat(tab_width.max(1));
+    let indent = if insert_spaces {
+        " ".repeat(tab_width.clamp(1, 16))
+    } else {
+        "\t".to_owned()
+    };
+    let indent_chars = indent.chars().count();
     let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
 
     if start_char == end_char {
@@ -494,7 +711,7 @@ pub fn indent_text(
         out.push_str(&text[..b_pos]);
         out.push_str(&indent);
         out.push_str(&text[b_pos..]);
-        let new_pos = start_char + indent.len();
+        let new_pos = start_char + indent_chars;
         return (out, (new_pos, new_pos));
     }
 
@@ -529,8 +746,8 @@ pub fn indent_text(
     out.push_str(&new_block);
     out.push_str(&text[block_end..]);
 
-    let new_start = start_char + indent.len();
-    let new_end = end_char + lines_indented * indent.len();
+    let new_start = start_char + indent_chars;
+    let new_end = end_char + lines_indented * indent_chars;
     (out, (new_start, new_end))
 }
 
@@ -567,7 +784,7 @@ pub fn unindent_text(
             1
         } else {
             line.bytes()
-                .take(tab_width.max(1))
+                .take(tab_width.clamp(1, 16))
                 .take_while(|&b| b == b' ')
                 .count()
         };
@@ -601,7 +818,12 @@ pub fn unindent_text(
 
 /// Inserts a newline at `range` preserving the current line's leading indentation,
 /// adding one extra indent level when the trimmed prefix ends with `{`, `[`, `(`, or `:`.
-pub fn auto_indent_newline(text: &str, range: (usize, usize), tab_width: usize) -> (String, usize) {
+pub fn auto_indent_newline(
+    text: &str,
+    range: (usize, usize),
+    tab_width: usize,
+    insert_spaces: bool,
+) -> (String, usize) {
     let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
     let b_start = char_to_byte_index(text, start_char);
     let b_end = char_to_byte_index(text, end_char);
@@ -617,7 +839,11 @@ pub fn auto_indent_newline(text: &str, range: (usize, usize), tab_width: usize) 
         line_prefix.trim_end().chars().last(),
         Some('{' | '[' | '(' | ':')
     ) {
-        " ".repeat(tab_width.max(1))
+        if insert_spaces {
+            " ".repeat(tab_width.clamp(1, 16))
+        } else {
+            "\t".to_owned()
+        }
     } else {
         String::new()
     };
@@ -955,15 +1181,51 @@ mod tests {
     #[test]
     fn block_indent_unindent_and_auto_indent() {
         let src = "line1\nline2\nline3";
-        let (indented, range) = indent_text(src, (0, 11), 4);
+        let (indented, range) = indent_text(src, (0, 11), 4, true);
         assert_eq!(indented, "    line1\n    line2\nline3");
         let (unindented, _) = unindent_text(&indented, range, 4);
         assert_eq!(unindented, src);
 
+        // Hard-tab mode
+        let (tab_indented, tab_range) = indent_text(src, (0, 11), 4, false);
+        assert_eq!(tab_indented, "\tline1\n\tline2\nline3");
+        let (tab_unindented, _) = unindent_text(&tab_indented, tab_range, 4);
+        assert_eq!(tab_unindented, src);
+
         let fn_line = "    fn main() {";
-        let (after_enter, caret) = auto_indent_newline(fn_line, (fn_line.len(), fn_line.len()), 4);
+        let (after_enter, caret) =
+            auto_indent_newline(fn_line, (fn_line.len(), fn_line.len()), 4, true);
         assert_eq!(after_enter, "    fn main() {\n        ");
         assert_eq!(caret, after_enter.len());
+
+        let (tab_enter, _) = auto_indent_newline("\tfn f() {", (9, 9), 4, false);
+        assert_eq!(tab_enter, "\tfn f() {\n\t\t");
+    }
+
+    #[test]
+    fn bookmarks_and_rope_indexing_work() {
+        let mut doc = Document::new_untitled(1, 1);
+        doc.apply_edit("alpha\nbeta\ngamma\ndelta\nepsilon".to_owned(), Some(0));
+        assert_eq!(doc.line_count(), 5);
+        assert_eq!(doc.line_to_char(3), 11);
+        assert_eq!(doc.char_to_line_col(13), (3, 3));
+
+        assert!(doc.toggle_bookmark(2));
+        assert!(doc.toggle_bookmark(4));
+        assert_eq!(doc.next_bookmark(1), Some(2));
+        assert_eq!(doc.next_bookmark(2), Some(4));
+        assert_eq!(doc.next_bookmark(4), Some(2)); // wraps around
+        assert_eq!(doc.prev_bookmark(2), Some(4)); // wraps backward
+        assert_eq!(doc.prev_bookmark(4), Some(2));
+
+        assert_eq!(doc.bookmarked_lines_text().as_deref(), Some("beta\ndelta"));
+        assert_eq!(doc.delete_bookmarked_lines(), 2);
+        assert_eq!(doc.content, "alpha\ngamma\nepsilon");
+        assert!(doc.bookmarks.is_empty());
+
+        // Undo restores deleted bookmarked lines!
+        doc.perform_undo();
+        assert_eq!(doc.content, "alpha\nbeta\ngamma\ndelta\nepsilon");
     }
 
     #[test]

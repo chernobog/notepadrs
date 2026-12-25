@@ -3,7 +3,9 @@ use std::path::PathBuf;
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Key, RichText, TextFormat, Ui};
 
-use crate::search::{FileSearchHit, MultiSearchReport, SearchOptions, SearchTarget};
+use crate::search::{
+    BulkReplaceReport, FileSearchHit, MultiSearchReport, SearchOptions, SearchTarget,
+};
 
 /// Scope for the bottom Search Results panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,7 @@ pub struct SearchResultsState {
     pub directory_input: String,
     pub file_filter: String,
     pub report: Option<MultiSearchReport>,
+    pub replace_preview: Option<BulkReplaceReport>,
     pub request_focus_query: bool,
 }
 
@@ -33,6 +36,7 @@ impl Default for SearchResultsState {
             directory_input: String::new(),
             file_filter: String::new(),
             report: None,
+            replace_preview: None,
             request_focus_query: false,
         }
     }
@@ -44,6 +48,9 @@ pub enum SearchResultsAction {
     RunSearch,
     PickDirectory,
     OpenHit(FileSearchHit),
+    ReplaceInOpenTabs,
+    PreviewReplaceInFiles,
+    ConfirmReplaceInFiles,
     Close,
 }
 
@@ -75,12 +82,14 @@ pub fn show_search_results_panel(
                 .clicked()
             {
                 state.scope = MultiSearchScope::OpenTabs;
+                state.replace_preview = None;
             }
             if ui
                 .selectable_label(state.scope == MultiSearchScope::Directory, "In Files")
                 .clicked()
             {
                 state.scope = MultiSearchScope::Directory;
+                state.replace_preview = None;
             }
 
             ui.separator();
@@ -88,8 +97,11 @@ pub fn show_search_results_panel(
             let query_edit = ui.add(
                 egui::TextEdit::singleline(&mut state.options.query)
                     .hint_text("Search across files...")
-                    .desired_width(220.0),
+                    .desired_width(200.0),
             );
+            if query_edit.changed() {
+                state.replace_preview = None;
+            }
             if state.request_focus_query {
                 query_edit.request_focus();
                 state.request_focus_query = false;
@@ -105,6 +117,7 @@ pub fn show_search_results_panel(
                 .clicked()
             {
                 state.options.case_sensitive = !state.options.case_sensitive;
+                state.replace_preview = None;
             }
             if ui
                 .selectable_label(state.options.whole_word, "\\b")
@@ -112,6 +125,7 @@ pub fn show_search_results_panel(
                 .clicked()
             {
                 state.options.whole_word = !state.options.whole_word;
+                state.replace_preview = None;
             }
             if ui
                 .selectable_label(state.options.use_regex, ".*")
@@ -119,6 +133,7 @@ pub fn show_search_results_panel(
                 .clicked()
             {
                 state.options.use_regex = !state.options.use_regex;
+                state.replace_preview = None;
             }
 
             if ui.button("Find All").clicked() {
@@ -136,6 +151,76 @@ pub fn show_search_results_panel(
             });
         });
 
+        // Replace row (supports Replace in Open Tabs & two-step Preview -> Confirm Replace in Files)
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Replace:").size(12.0));
+            let rep_edit = ui.add(
+                egui::TextEdit::singleline(&mut state.options.replace_with)
+                    .hint_text("Replacement text (supports $1 in regex mode)")
+                    .desired_width(220.0),
+            );
+            if rep_edit.changed() {
+                state.replace_preview = None;
+            }
+
+            let has_query = !state.options.query.is_empty();
+            match state.scope {
+                MultiSearchScope::OpenTabs => {
+                    if ui
+                        .add_enabled(has_query, egui::Button::new("Replace in Open Tabs"))
+                        .on_hover_text("Replaces across all open tabs (each tab can be undone)")
+                        .clicked()
+                    {
+                        action = Some(SearchResultsAction::ReplaceInOpenTabs);
+                    }
+                }
+                MultiSearchScope::Directory => {
+                    if ui
+                        .add_enabled(has_query, egui::Button::new("Preview Replace in Files"))
+                        .on_hover_text(
+                            "Dry-run scan showing exact files & occurrences before modifying disk",
+                        )
+                        .clicked()
+                    {
+                        action = Some(SearchResultsAction::PreviewReplaceInFiles);
+                    }
+                    if let Some(ref preview) = state.replace_preview {
+                        if preview.error.is_none() && preview.total_replacements > 0 {
+                            let label = format!(
+                                "Confirm Replace ({} hit(s) in {} file(s))",
+                                preview.total_replacements, preview.files_modified
+                            );
+                            if ui
+                                .button(
+                                    RichText::new(label)
+                                        .strong()
+                                        .color(Color32::from_rgb(235, 165, 55)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(SearchResultsAction::ConfirmReplaceInFiles);
+                            }
+                            if ui.small_button("Cancel").clicked() {
+                                state.replace_preview = None;
+                            }
+                        } else if let Some(ref err) = preview.error {
+                            ui.label(
+                                RichText::new(format!("Replace error: {err}"))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(235, 95, 90)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Dry-run: 0 occurrences to replace.")
+                                    .size(11.5)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
         // Directory + file filter row when in "In Files" mode
         if state.scope == MultiSearchScope::Directory {
             ui.horizontal(|ui| {
@@ -145,10 +230,14 @@ pub fn show_search_results_panel(
                         .hint_text("/path/to/folder")
                         .desired_width(280.0),
                 );
+                if dir_edit.changed() {
+                    state.replace_preview = None;
+                }
                 if dir_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     action = Some(SearchResultsAction::RunSearch);
                 }
                 if ui.button("Browse...").clicked() {
+                    state.replace_preview = None;
                     action = Some(SearchResultsAction::PickDirectory);
                 }
 
@@ -159,6 +248,9 @@ pub fn show_search_results_panel(
                         .hint_text("*.rs, *.md (optional)")
                         .desired_width(150.0),
                 );
+                if filter_edit.changed() {
+                    state.replace_preview = None;
+                }
                 if filter_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     action = Some(SearchResultsAction::RunSearch);
                 }
