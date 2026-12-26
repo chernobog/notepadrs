@@ -64,4 +64,4 @@ Every push and pull request runs `.github/workflows/ci.yml`:
 - `clippy --target wasm32-unknown-unknown -- -D warnings` on `notepadrs-plugin-sdk` and all 4 starter WASM plugins + starter WASM builds + Ed25519 signing/registry smoke tests + end-to-end integration tests
 - Cross-platform `clippy --all-targets -- -D warnings`, `cargo test --all-targets`, and release builds on Linux, macOS, and Windows
 
-Pushing a `v*` tag triggers `.github/workflows/release.yml`, packaging Linux (`.tar.gz` + `.desktop`), macOS (`.tar.gz` + `NotepadRS.app`), and Windows (`.zip`) release archives with all 4 starter WASM plugins and `SHA256SUMS.txt` into a GitHub Release.
+Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers `.github/workflows/release.yml`, packaging Linux (`.tar.gz` + `.desktop`), macOS (`.tar.gz` + `NotepadRS.app`), and Windows (`.zip`) release archives with all 4 starter WASM plugins and `SHA256SUMS.txt` into a GitHub Release. Optionally configure the `PLUGIN_SIGNING_KEY` repository secret to sign bundled first-party plugins in CI.

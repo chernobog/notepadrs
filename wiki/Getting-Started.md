@@ -47,16 +47,35 @@ cd notepadrs
 
 # Run in release mode for instant startup and smooth scrolling
 cargo run --release
+
+# Run tests and lints
+cargo test --all-targets
+cargo clippy --all-targets -- -D warnings
 ```
 
-### Build the Starter WASM Plugins (Optional)
+### Build & Sign the Starter WASM Plugins (Optional)
+
+Four starter plugins live under `plugins/` (`text-tools`, `json-base64-tools`, `hash-uuid-tools`, and `markdown-csv-tools`), built on the zero-dependency `plugins/notepadrs-plugin-sdk` crate:
 
 ```bash
+# 1. Install the WebAssembly target once
 rustup target add wasm32-unknown-unknown
+
+# 2. Build all 4 starter plugins into plugins/dist/
 bash plugins/build_plugins.sh
+
+# 3. Generate an Ed25519 signing keypair and sign each plugin
+cargo run --bin notepadrs-plugin-sign -- keygen author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/text-tools author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/json-base64-tools author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/hash-uuid-tools author.key
+cargo run --bin notepadrs-plugin-sign -- sign plugins/dist/markdown-csv-tools author.key
+
+# 4. Verify plugin signatures
+cargo run --bin notepadrs-plugin-sign -- verify plugins/dist/text-tools
 ```
 
-The compiled plugin folders are placed in `plugins/dist/text-tools`, `plugins/dist/json-base64-tools`, `plugins/dist/hash-uuid-tools`, and `plugins/dist/markdown-csv-tools`. See [[Plugin System & Security|Plugin-System-and-Security]] for signing and installing them.
+Then open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`) to click **Install Plugin Folder...** locally, or switch to the **Signed Registries** tab to subscribe to any signed feed. See [[Plugin System & Security|Plugin-System-and-Security]] and [[Signed Registries & Distribution|Signed-Registries-and-Distribution]] for full details.
 
 ---
 
