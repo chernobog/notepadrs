@@ -52,8 +52,11 @@ impl SidebarState {
         if !root.is_dir() {
             return;
         }
+        // Canonicalize once here; since `scan_dir_recursive` skips symlinks, every scanned
+        // path in `tree` and `flat_files` is already canonical (zero per-frame syscalls).
+        let scan_root = root.canonicalize().unwrap_or(root);
         let mut count = 0usize;
-        self.tree = scan_dir_recursive(&root, 1, &mut count, &mut self.flat_files);
+        self.tree = scan_dir_recursive(&scan_root, 1, &mut count, &mut self.flat_files);
     }
 }
 
@@ -79,8 +82,7 @@ pub fn show_sidebar(
 
     let active_file_path = documents
         .get(active_tab)
-        .and_then(|d| d.path.as_ref())
-        .and_then(|p| p.canonicalize().ok().or_else(|| Some(p.clone())));
+        .and_then(|d| d.canonical_path.as_deref().or(d.path.as_deref()));
 
     let dirty_dot = Color32::from_rgb(228, 92, 82);
     let active_highlight = if dark_mode {
@@ -244,7 +246,7 @@ pub fn show_sidebar(
                                 render_tree_nodes(
                                     &state.tree,
                                     &filter_lower,
-                                    active_file_path.as_deref(),
+                                    active_file_path,
                                     active_highlight,
                                     ui,
                                     &mut action,
@@ -295,11 +297,7 @@ fn render_tree_nodes(
                 if !filter_lower.is_empty() && !name.to_ascii_lowercase().contains(filter_lower) {
                     continue;
                 }
-                let is_active = active_path.is_some_and(|ap| {
-                    path.canonicalize()
-                        .map(|cp| cp == ap)
-                        .unwrap_or_else(|_| path == ap)
-                });
+                let is_active = active_path.is_some_and(|ap| path.as_path() == ap);
                 let text = if is_active {
                     RichText::new(name).size(12.0).strong().color(active_color)
                 } else {

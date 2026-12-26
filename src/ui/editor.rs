@@ -4,7 +4,7 @@ use egui::{
 };
 
 use crate::document::{
-    auto_indent_newline, find_matching_bracket, indent_text, unindent_text, Document,
+    auto_indent_newline, find_matching_bracket_at_byte, indent_text, unindent_text, Document,
 };
 use crate::search::SearchMatch;
 use crate::syntax::SyntaxHighlighter;
@@ -156,7 +156,8 @@ pub fn show_editor(
     let available_width = ui.available_width();
     let language = doc.language.clone();
     let doc_revision = doc.revision;
-    let bracket_pair = find_matching_bracket(&doc.content, doc.cursor_char_index);
+    let cursor_byte = doc.char_to_byte(doc.cursor_char_index);
+    let bracket_pair = find_matching_bracket_at_byte(&doc.content, cursor_byte);
 
     let scroll_area = if word_wrap {
         egui::ScrollArea::vertical()
@@ -164,9 +165,26 @@ pub fn show_editor(
         egui::ScrollArea::both()
     };
 
-    // Snapshot before TextEdit mutates doc.content so typing is captured in Document::undo.
-    let pre_edit_content = doc.content.clone();
+    // Only clone `doc.content` for undo snapshotting on frames where `TextEdit` could actually
+    // mutate text (avoids multi-megabyte allocations on every scroll/hover/idle frame).
+    let might_edit = (has_focus || scroll_to_cursor)
+        && ui.ctx().input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
+        });
+    let pre_edit_content = might_edit.then(|| doc.content.clone());
     let pre_edit_cursor = doc.cursor_char_index;
+    // On non-editing frames, `doc_revision` is authoritative for O(1) large-file cache keying;
+    // on editing frames, bypass revision-only hashing so same-length edits never render stale text.
+    let cache_revision = if might_edit { None } else { Some(doc_revision) };
 
     scroll_area
         .id_salt(("notepadrs_editor_scroll", pane_id, doc.id))
@@ -192,7 +210,7 @@ pub fn show_editor(
                     };
                     let job = highlighter.layout_job_with_options(
                         buf.as_str(),
-                        Some(doc_revision),
+                        cache_revision,
                         &language,
                         dark_mode,
                         syntax_theme,
@@ -224,12 +242,13 @@ pub fn show_editor(
                 let output = text_edit.show(ui);
 
                 if output.response.changed() {
-                    if doc.content != pre_edit_content {
-                        doc.undo
-                            .push_typing_snapshot(pre_edit_content, pre_edit_cursor);
-                        doc.revision = doc.revision.wrapping_add(1);
-                        doc.sync_rope();
+                    if let Some(prev) = pre_edit_content {
+                        if doc.content != prev {
+                            doc.undo.push_typing_snapshot(prev, pre_edit_cursor);
+                        }
                     }
+                    doc.revision = doc.revision.wrapping_add(1);
+                    doc.sync_rope();
                     text_changed = true;
                 }
                 if output.response.clicked() || output.response.gained_focus() || text_changed {
@@ -306,12 +325,12 @@ pub fn show_editor(
 
                     for placed_row in &output.galley.rows {
                         let row_y = output.galley_pos.y + placed_row.pos.y;
+                        if row_y > clip_max_y {
+                            break;
+                        }
                         let row_h = placed_row.rect().height().max(font_size);
 
-                        if is_first_row_of_line
-                            && row_y + row_h >= clip_min_y
-                            && row_y <= clip_max_y
-                        {
+                        if is_first_row_of_line && row_y + row_h >= clip_min_y {
                             if let Some(pos) = gutter_click_pos {
                                 if pos.y >= row_y && pos.y < row_y + row_h {
                                     clicked_line = Some(logical_line);

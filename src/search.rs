@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use regex::{Regex, RegexBuilder};
@@ -362,13 +361,7 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
         if !matches_file_filter(path, &patterns) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() > opts.max_file_size_bytes {
-            continue;
-        }
-        let Ok(bytes) = fs::read(path) else {
+        let Ok(bytes) = read_regular_file_bounded(path, opts.max_file_size_bytes) else {
             continue;
         };
         if is_likely_binary(&bytes) {
@@ -439,10 +432,13 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
         return report;
     }
 
-    if let Err(err) = build_regex(&opts.search) {
-        report.error = Some(err);
-        return report;
-    }
+    let re = match build_regex(&opts.search) {
+        Ok(re) => re,
+        Err(err) => {
+            report.error = Some(err);
+            return report;
+        }
+    };
 
     let patterns = parse_filter_patterns(&opts.file_filter);
     let walker = WalkDir::new(&opts.directory)
@@ -467,32 +463,32 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
 
         report.files_scanned += 1;
         let (text, encoding, line_ending) = decode_bytes(&bytes);
-        let (updated, count) = match replace_all(&text, &opts.search) {
-            Ok(res) => res,
-            Err(err) => {
-                report.error = Some(err);
-                return report;
+
+        if dry_run {
+            let count = re.find_iter(&text).filter(|m| m.start() != m.end()).count();
+            if count > 0 {
+                report.files_modified += 1;
+                report.total_replacements += count;
+                report.modified_paths.push(path.to_path_buf());
             }
-        };
+            continue;
+        }
+
+        let (updated, count) =
+            replace_all_with_regex(&text, &re, &opts.search.replace_with, opts.search.use_regex);
         if count == 0 {
             continue;
         }
 
-        if dry_run {
-            report.files_modified += 1;
-            report.total_replacements += count;
-            report.modified_paths.push(path.to_path_buf());
-        } else {
-            let encoded = encode_text(&updated, encoding, line_ending);
-            match atomic_write_regular_file(path, &encoded) {
-                Ok(()) => {
-                    report.files_modified += 1;
-                    report.total_replacements += count;
-                    report.modified_paths.push(path.to_path_buf());
-                }
-                Err(e) => {
-                    report.write_errors.push(format!("{}: {e}", path.display()));
-                }
+        let encoded = encode_text(&updated, encoding, line_ending);
+        match atomic_write_regular_file(path, &encoded) {
+            Ok(()) => {
+                report.files_modified += 1;
+                report.total_replacements += count;
+                report.modified_paths.push(path.to_path_buf());
+            }
+            Err(e) => {
+                report.write_errors.push(format!("{}: {e}", path.display()));
             }
         }
     }
@@ -574,7 +570,7 @@ fn is_likely_binary(bytes: &[u8]) -> bool {
     bytes[..check_len].contains(&0)
 }
 
-/// Finds the next or previous match index relative to `cursor_char`.
+/// Finds the next or previous match index relative to `cursor_char` using O(log N) binary search.
 pub fn next_match_index(
     matches: &[SearchMatch],
     cursor_char: usize,
@@ -586,19 +582,23 @@ pub fn next_match_index(
     }
 
     if forward {
-        if let Some(idx) = matches.iter().position(|m| m.char_start >= cursor_char) {
+        let idx = matches.partition_point(|m| m.char_start < cursor_char);
+        if idx < matches.len() {
             Some(idx)
         } else if wrap_around {
             Some(0)
         } else {
             None
         }
-    } else if let Some(idx) = matches.iter().rposition(|m| m.char_end <= cursor_char) {
-        Some(idx)
-    } else if wrap_around {
-        Some(matches.len() - 1)
     } else {
-        None
+        let idx = matches.partition_point(|m| m.char_end <= cursor_char);
+        if idx > 0 {
+            Some(idx - 1)
+        } else if wrap_around {
+            Some(matches.len() - 1)
+        } else {
+            None
+        }
     }
 }
 
@@ -615,8 +615,14 @@ pub fn replace_match(
 
     let replacement = if opts.use_regex {
         let re = build_regex(opts)?;
-        let slice = &text[m.byte_start..m.byte_end];
-        re.replace(slice, opts.replace_with.as_str()).into_owned()
+        if let Some(caps) = re.captures_at(text, m.byte_start) {
+            let mut expanded = String::new();
+            caps.expand(&opts.replace_with, &mut expanded);
+            expanded
+        } else {
+            let slice = &text[m.byte_start..m.byte_end];
+            re.replace(slice, opts.replace_with.as_str()).into_owned()
+        }
     } else {
         opts.replace_with.clone()
     };
@@ -631,32 +637,75 @@ pub fn replace_match(
     Ok((out, caret_char))
 }
 
-/// Replaces all occurrences in `text`, returning the updated text and the number of replacements.
+/// Single-pass replacement over all non-empty matches of `re`, skipping zero-length matches
+/// consistently with [`find_all`] so counts and output always agree.
+fn replace_all_with_regex(
+    text: &str,
+    re: &Regex,
+    replace_with: &str,
+    use_regex: bool,
+) -> (String, usize) {
+    let mut out = String::new();
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+
+    if use_regex {
+        for caps in re.captures_iter(text) {
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            if m.start() == m.end() {
+                continue;
+            }
+            if count == 0 {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[last_end..m.start()]);
+            caps.expand(replace_with, &mut out);
+            last_end = m.end();
+            count += 1;
+        }
+    } else {
+        for m in re.find_iter(text) {
+            if m.start() == m.end() {
+                continue;
+            }
+            if count == 0 {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[last_end..m.start()]);
+            out.push_str(replace_with);
+            last_end = m.end();
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        return (text.to_owned(), 0);
+    }
+    out.push_str(&text[last_end..]);
+    (out, count)
+}
+
+/// Replaces all non-empty occurrences in `text`, returning the updated text and replacement count.
 pub fn replace_all(text: &str, opts: &SearchOptions) -> Result<(String, usize), String> {
     if opts.query.is_empty() {
         return Ok((text.to_owned(), 0));
     }
 
     let re = build_regex(opts)?;
-    let count = re.find_iter(text).filter(|m| m.start() != m.end()).count();
-    if count == 0 {
-        return Ok((text.to_owned(), 0));
-    }
-
-    let replaced = if opts.use_regex {
-        re.replace_all(text, opts.replace_with.as_str())
-            .into_owned()
-    } else {
-        re.replace_all(text, regex::NoExpand(opts.replace_with.as_str()))
-            .into_owned()
-    };
-
-    Ok((replaced, count))
+    Ok(replace_all_with_regex(
+        text,
+        &re,
+        &opts.replace_with,
+        opts.use_regex,
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -834,5 +883,35 @@ mod tests {
             "old_token stays safe\n"
         );
         assert_eq!(fs::read(&bin_file).unwrap(), b"\0\x01old_token\0");
+    }
+
+    #[test]
+    fn replace_all_skips_zero_length_matches_consistently_and_next_match_binary_searches() {
+        // Regex `a*` produces zero-length matches between every non-'a' char; only non-empty runs should be replaced.
+        let opts = SearchOptions {
+            query: "a*".to_owned(),
+            replace_with: "X".to_owned(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let (updated, count) = replace_all("baab", &opts).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(updated, "bXb");
+
+        let res = find_all(
+            "one two one three one",
+            &SearchOptions {
+                query: "one".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.matches.len(), 3);
+        assert_eq!(next_match_index(&res.matches, 0, true, true), Some(0));
+        assert_eq!(next_match_index(&res.matches, 4, true, true), Some(1));
+        assert_eq!(next_match_index(&res.matches, 20, true, true), Some(0));
+        assert_eq!(next_match_index(&res.matches, 20, true, false), None);
+        assert_eq!(next_match_index(&res.matches, 12, false, true), Some(1));
+        assert_eq!(next_match_index(&res.matches, 0, false, true), Some(2));
+        assert_eq!(next_match_index(&res.matches, 0, false, false), None);
     }
 }

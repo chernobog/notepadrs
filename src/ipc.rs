@@ -9,10 +9,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::fs_util::{atomic_write_private, read_regular_file_bounded};
 
@@ -21,6 +22,8 @@ const MAX_LOCK_BYTES: u64 = 4 * 1024;
 const MAX_IPC_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_PATHS_PER_REQUEST: usize = 64;
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(2);
+
+type WakeupHook = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InstanceLock {
@@ -39,7 +42,21 @@ struct OpenPathsRequest {
 pub struct SingleInstanceServer {
     lock_path: PathBuf,
     token: String,
+    on_request: WakeupHook,
     pub rx: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+impl SingleInstanceServer {
+    /// Registers an optional callback invoked on the IPC thread immediately after
+    /// authenticated paths are queued (e.g., `ctx.request_repaint()`), avoiding idle polling.
+    pub fn set_on_request<F>(&self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.on_request.lock() {
+            *guard = Some(Box::new(callback));
+        }
+    }
 }
 
 impl Drop for SingleInstanceServer {
@@ -51,6 +68,7 @@ impl Drop for SingleInstanceServer {
                 }
             }
         }
+        self.token.zeroize();
     }
 }
 
@@ -116,6 +134,7 @@ pub fn start_server(data_dir: &Path) -> std::io::Result<SingleInstanceServer> {
     getrandom::fill(&mut raw_token)
         .map_err(|e| std::io::Error::other(format!("CSPRNG failed: {e}")))?;
     let token = hex::encode(raw_token);
+    raw_token.zeroize();
 
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
     let port = listener.local_addr()?.port();
@@ -131,21 +150,33 @@ pub fn start_server(data_dir: &Path) -> std::io::Result<SingleInstanceServer> {
     atomic_write_private(&lock_path, &lock_json)?;
 
     let (tx, rx) = mpsc::channel();
-    let expected_token = token.clone();
+    let on_request: WakeupHook = Arc::new(Mutex::new(None));
+    let hook_clone = Arc::clone(&on_request);
+    let mut expected_token = token.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            handle_client(stream, &expected_token, &tx);
+            if !handle_client(stream, &expected_token, &tx, &hook_clone) {
+                break;
+            }
         }
+        expected_token.zeroize();
     });
 
     Ok(SingleInstanceServer {
         lock_path,
         token,
+        on_request,
         rx,
     })
 }
 
-fn handle_client(mut stream: TcpStream, expected_token: &str, tx: &mpsc::Sender<Vec<PathBuf>>) {
+/// Handles one incoming IPC connection. Returns `false` if the receiver side has closed.
+fn handle_client(
+    mut stream: TcpStream,
+    expected_token: &str,
+    tx: &mpsc::Sender<Vec<PathBuf>>,
+    on_request: &WakeupHook,
+) -> bool {
     let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
 
@@ -154,20 +185,20 @@ fn handle_client(mut stream: TcpStream, expected_token: &str, tx: &mpsc::Sender<
         .take(MAX_IPC_REQUEST_BYTES + 1)
         .read_to_end(&mut buf)
     else {
-        return;
+        return true;
     };
     if (buf.len() as u64) > MAX_IPC_REQUEST_BYTES {
         let _ = stream.write_all(b"ERR");
-        return;
+        return true;
     }
 
     let Ok(req) = serde_json::from_slice::<OpenPathsRequest>(&buf) else {
         let _ = stream.write_all(b"ERR");
-        return;
+        return true;
     };
     if !constant_time_eq(req.token.as_bytes(), expected_token.as_bytes()) {
         let _ = stream.write_all(b"NO");
-        return;
+        return true;
     }
 
     let paths: Vec<PathBuf> = req
@@ -180,6 +211,14 @@ fn handle_client(mut stream: TcpStream, expected_token: &str, tx: &mpsc::Sender<
 
     if tx.send(paths).is_ok() {
         let _ = stream.write_all(b"OK");
+        if let Ok(guard) = on_request.lock() {
+            if let Some(cb) = guard.as_ref() {
+                cb();
+            }
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -201,10 +240,17 @@ mod tests {
 
     #[test]
     fn forwards_paths_with_valid_token_and_rejects_wrong_token_or_oversized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dir = tempdir().unwrap();
         let server = start_server(dir.path()).unwrap();
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_clone = Arc::clone(&wakeups);
+        server.set_on_request(move || {
+            wakeups_clone.fetch_add(1, Ordering::SeqCst);
+        });
 
-        // 1. Valid client handoff succeeds and delivers paths.
+        // 1. Valid client handoff succeeds, delivers paths, and invokes wakeup callback.
         let sample = dir.path().join("hello.rs");
         assert!(try_forward_to_existing(
             dir.path(),
@@ -212,6 +258,7 @@ mod tests {
         ));
         let received = server.rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(received, vec![sample]);
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
 
         // 2. Attacker with wrong token is rejected and nothing is sent to app.
         let lock_bytes = fs::read(dir.path().join(INSTANCE_LOCK_FILE)).unwrap();
@@ -230,6 +277,7 @@ mod tests {
         let n = bad_stream.read(&mut resp).unwrap();
         assert_eq!(&resp[..n], b"NO");
         assert!(server.rx.try_recv().is_err());
+        assert_eq!(wakeups.load(Ordering::SeqCst), 1);
 
         // 3. Oversized payload (>64 KB) is rejected without allocating unbounded memory.
         let mut big_stream = TcpStream::connect(addr).unwrap();

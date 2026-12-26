@@ -255,6 +255,8 @@ pub struct Document {
     pub id: u64,
     pub title: String,
     pub path: Option<PathBuf>,
+    /// Cached canonicalized path computed once on open/restore/save to avoid per-frame syscalls.
+    pub canonical_path: Option<PathBuf>,
     pub content: String,
     pub is_dirty: bool,
     pub line_ending: LineEnding,
@@ -270,6 +272,21 @@ pub struct Document {
     pub bookmarks: BTreeSet<usize>,
     rope: Rope,
     rope_revision: u64,
+    cached_word_count: usize,
+}
+
+const MAX_WORD_COUNT_BYTES: usize = 2 * 1024 * 1024;
+
+fn compute_word_count(text: &str) -> usize {
+    if text.len() <= MAX_WORD_COUNT_BYTES {
+        text.split_whitespace().count()
+    } else {
+        0
+    }
+}
+
+fn canonicalize_lossy(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 impl Document {
@@ -279,6 +296,7 @@ impl Document {
             id,
             title: format!("new {untitled_number}"),
             path: None,
+            canonical_path: None,
             content: String::new(),
             is_dirty: false,
             line_ending: LineEnding::platform_default(),
@@ -293,6 +311,7 @@ impl Document {
             bookmarks: BTreeSet::new(),
             rope: Rope::new(),
             rope_revision: 0,
+            cached_word_count: 0,
         }
     }
 
@@ -311,12 +330,15 @@ impl Document {
         disk_fingerprint: Option<DiskFingerprint>,
         bookmarks: BTreeSet<usize>,
     ) -> Self {
+        let canonical_path = path.as_deref().map(canonicalize_lossy);
         let rope = Rope::from_str(&content);
         let char_len = rope.len_chars();
+        let cached_word_count = compute_word_count(&content);
         Self {
             id,
             title,
             path,
+            canonical_path,
             content,
             is_dirty,
             line_ending,
@@ -331,6 +353,7 @@ impl Document {
             bookmarks,
             rope,
             rope_revision: 0,
+            cached_word_count,
         }
     }
 
@@ -367,6 +390,8 @@ impl Document {
         let disk_fingerprint = DiskFingerprint::read(&path);
         let (content, encoding, line_ending) = decode_bytes(&bytes);
         let rope = Rope::from_str(&content);
+        let cached_word_count = compute_word_count(&content);
+        let canonical_path = Some(canonicalize_lossy(&path));
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -376,6 +401,7 @@ impl Document {
             id,
             title,
             path: Some(path),
+            canonical_path,
             content,
             is_dirty: false,
             line_ending,
@@ -390,13 +416,15 @@ impl Document {
             bookmarks: BTreeSet::new(),
             rope,
             rope_revision: 0,
+            cached_word_count,
         })
     }
 
-    /// Synchronizes the internal `ropey::Rope` line/character index after `content` changes.
+    /// Synchronizes the internal `ropey::Rope` index and cached word count after `content` changes.
     pub fn sync_rope(&mut self) {
         if self.rope_revision != self.revision || self.rope.len_bytes() != self.content.len() {
             self.rope = Rope::from_str(&self.content);
+            self.cached_word_count = compute_word_count(&self.content);
             self.rope_revision = self.revision;
         }
     }
@@ -420,6 +448,16 @@ impl Document {
             self.rope.len_chars()
         } else {
             self.content.chars().count()
+        }
+    }
+
+    /// Fast O(log N) conversion from a 0-based char offset to a UTF-8 byte offset.
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        if self.rope_is_current() {
+            let clamped = char_idx.min(self.rope.len_chars());
+            self.rope.char_to_byte(clamped)
+        } else {
+            char_to_byte_index(&self.content, char_idx)
         }
     }
 
@@ -452,6 +490,7 @@ impl Document {
         let bytes = encode_text(&self.content, self.encoding, self.line_ending);
         fs::write(path, bytes)?;
         self.path = Some(path.to_path_buf());
+        self.canonical_path = Some(canonicalize_lossy(path));
         if let Some(name) = path.file_name() {
             self.title = name.to_string_lossy().into_owned();
         }
@@ -638,15 +677,14 @@ impl Document {
         self.is_dirty || (self.path.is_none() && !self.content.is_empty())
     }
 
-    /// Computes live stats for the status bar using the O(log N) Rope index for huge files.
+    /// Computes live stats for the status bar using the O(1)/O(log N) Rope & cached word count.
     pub fn stats(&self) -> DocumentStats {
         let char_count = self.char_count();
         let line_count = self.line_count();
-        // Avoid scanning tens of megabytes per frame for word count on huge log files.
-        let word_count = if self.content.len() <= 2 * 1024 * 1024 {
-            self.content.split_whitespace().count()
+        let word_count = if self.rope_is_current() {
+            self.cached_word_count
         } else {
-            0
+            compute_word_count(&self.content)
         };
         let (cursor_line, cursor_col) = self.char_to_line_col(self.cursor_char_index);
 
@@ -861,11 +899,18 @@ pub fn auto_indent_newline(
 /// Finds the byte offsets `(open_byte, close_byte)` of a matching bracket pair (`()`, `[]`, `{}`)
 /// adjacent to `cursor_char` (checking the character right before or right at the cursor).
 pub fn find_matching_bracket(text: &str, cursor_char: usize) -> Option<(usize, usize)> {
+    let cursor_byte = char_to_byte_index(text, cursor_char);
+    find_matching_bracket_at_byte(text, cursor_byte)
+}
+
+/// Same as [`find_matching_bracket`], taking a precomputed UTF-8 byte offset (`Document::char_to_byte`)
+/// to avoid O(N) character scanning on every frame.
+pub fn find_matching_bracket_at_byte(text: &str, cursor_byte: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if bytes.is_empty() {
         return None;
     }
-    let cursor_byte = char_to_byte_index(text, cursor_char);
+    let cursor_byte = cursor_byte.min(bytes.len());
 
     // Prefer checking the bracket right before the cursor (just typed), then at the cursor.
     let candidates = [cursor_byte.checked_sub(1), Some(cursor_byte)];

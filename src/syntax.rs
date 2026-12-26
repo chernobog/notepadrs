@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
@@ -10,6 +11,8 @@ use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::search::SearchMatch;
+
+const MAX_LAYOUT_CACHE_ENTRIES: usize = 8;
 
 /// Key used to memoize highlighted `LayoutJob` output across frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,13 +30,14 @@ struct CacheKey {
     bracket_pair: Option<(usize, usize)>,
 }
 
-/// Syntax highlighting engine backed by `syntect` with single-entry frame memoization.
+/// Syntax highlighting engine backed by `syntect` with a bounded LRU `LayoutJob` cache
+/// (so Split View panes and Markdown Preview fenced code blocks do not thrash each other).
 pub struct SyntaxHighlighter {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
     languages: Vec<String>,
     themes: Vec<String>,
-    cache: Option<(CacheKey, LayoutJob)>,
+    cache: VecDeque<(CacheKey, LayoutJob)>,
 }
 
 impl Default for SyntaxHighlighter {
@@ -71,7 +75,7 @@ impl SyntaxHighlighter {
             theme_set,
             languages,
             themes,
-            cache: None,
+            cache: VecDeque::with_capacity(MAX_LAYOUT_CACHE_ENTRIES),
         }
     }
 
@@ -183,9 +187,14 @@ impl SyntaxHighlighter {
             bracket_pair,
         };
 
-        if let Some((cached_key, cached_job)) = &self.cache {
-            if *cached_key == key {
-                return cached_job.clone();
+        if let Some(pos) = self.cache.iter().position(|(k, _)| *k == key) {
+            if pos > 0 {
+                if let Some(entry) = self.cache.remove(pos) {
+                    self.cache.push_front(entry);
+                }
+            }
+            if let Some((_, job)) = self.cache.front() {
+                return job.clone();
             }
         }
 
@@ -201,7 +210,10 @@ impl SyntaxHighlighter {
             active_match,
             bracket_pair,
         );
-        self.cache = Some((key, job.clone()));
+        if self.cache.len() >= MAX_LAYOUT_CACHE_ENTRIES {
+            self.cache.pop_back();
+        }
+        self.cache.push_front((key, job.clone()));
         job
     }
 
@@ -621,5 +633,32 @@ mod tests {
             Some((6, 10)), // both mid-UTF-8 bytes!
         );
         assert_eq!(job.text, src);
+    }
+
+    #[test]
+    fn lru_cache_retains_multiple_panes_without_thrashing() {
+        let mut hl = SyntaxHighlighter::new();
+        for i in 0..10 {
+            let text = format!("fn pane_{i}() {{ let x = {i}; }}\n");
+            let job = hl.layout_job(&text, "Rust", true, 14.0, f32::INFINITY, &[], None, None);
+            assert_eq!(job.text, text);
+        }
+        assert_eq!(hl.cache.len(), MAX_LAYOUT_CACHE_ENTRIES);
+
+        // Accessing the 2nd most recent pane promotes it to the front without growing cache.
+        let prev_text = "fn pane_8() { let x = 8; }\n";
+        let hit = hl.layout_job(
+            prev_text,
+            "Rust",
+            true,
+            14.0,
+            f32::INFINITY,
+            &[],
+            None,
+            None,
+        );
+        assert_eq!(hit.text, prev_text);
+        assert_eq!(hl.cache.len(), MAX_LAYOUT_CACHE_ENTRIES);
+        assert_eq!(hl.cache.front().unwrap().1.text, prev_text);
     }
 }

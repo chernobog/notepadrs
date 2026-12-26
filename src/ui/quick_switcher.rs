@@ -217,7 +217,8 @@ fn collect_candidates(
             .path
             .as_ref()
             .map(|p| {
-                open_paths.insert(p.canonicalize().unwrap_or_else(|_| p.clone()));
+                let canon = doc.canonical_path.as_ref().unwrap_or(p);
+                open_paths.insert(canon.clone());
                 relative_display(p, workspace_root)
             })
             .unwrap_or_else(|| "unsaved scratchpad".to_owned());
@@ -234,10 +235,9 @@ fn collect_candidates(
         }
     }
 
-    // 2. Workspace files not already open
+    // 2. Workspace files not already open (paths in `workspace_files` are already canonicalized by SidebarState::refresh)
     for path in workspace_files {
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if open_paths.contains(&canonical) {
+        if open_paths.contains(path) {
             continue;
         }
         let name = path

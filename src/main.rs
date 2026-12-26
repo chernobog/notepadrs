@@ -47,13 +47,15 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "NotepadRS",
         native_options,
-        Box::new(move |_cc| {
+        Box::new(move |cc| {
             let mut app = NotepadRsApp::with_plugin_manager(
                 initial_files,
                 session_store,
                 PluginManager::default_location(safe_mode),
             );
             if let Some(server) = ipc_server {
+                let repaint_ctx = cc.egui_ctx.clone();
+                server.set_on_request(move || repaint_ctx.request_repaint());
                 app.set_ipc_server(server);
             }
             Ok(Box::new(app))

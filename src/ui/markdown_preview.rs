@@ -16,6 +16,7 @@ pub fn show_markdown_preview(
     markdown: &str,
     highlighter: &mut SyntaxHighlighter,
     dark_mode: bool,
+    syntax_theme: &str,
     base_font_size: f32,
     ui: &mut Ui,
 ) -> Option<MarkdownPreviewAction> {
@@ -75,6 +76,7 @@ pub fn show_markdown_preview(
                     let mut renderer = PreviewRenderer {
                         highlighter,
                         dark_mode,
+                        syntax_theme,
                         base_font_size,
                         text_color,
                         heading_color,
@@ -85,6 +87,8 @@ pub fn show_markdown_preview(
                         quote_bar,
                         action: &mut action,
                         task_index: 0,
+                        code_block_index: 0,
+                        table_index: 0,
                         inline_buf: LayoutJob::default(),
                         bold: false,
                         italic: false,
@@ -118,6 +122,7 @@ pub fn show_markdown_preview(
 struct PreviewRenderer<'a> {
     highlighter: &'a mut SyntaxHighlighter,
     dark_mode: bool,
+    syntax_theme: &'a str,
     base_font_size: f32,
     text_color: Color32,
     heading_color: Color32,
@@ -128,6 +133,8 @@ struct PreviewRenderer<'a> {
     quote_bar: Color32,
     action: &'a mut Option<MarkdownPreviewAction>,
     task_index: usize,
+    code_block_index: usize,
+    table_index: usize,
 
     inline_buf: LayoutJob,
     bold: bool,
@@ -430,6 +437,9 @@ impl<'a> PreviewRenderer<'a> {
     }
 
     fn render_code_block(&mut self, ui: &mut Ui) {
+        let block_idx = self.code_block_index;
+        self.code_block_index += 1;
+
         let lang = if self.code_block_lang.is_empty() {
             "Plain Text".to_owned()
         } else {
@@ -440,10 +450,13 @@ impl<'a> PreviewRenderer<'a> {
 
         let code = self.code_block_buf.trim_end_matches('\n');
         let code_font = (self.base_font_size * 0.92).max(11.0);
-        let job = self.highlighter.layout_job(
+        let job = self.highlighter.layout_job_with_options(
             code,
+            None,
             &lang,
             self.dark_mode,
+            self.syntax_theme,
+            egui::FontFamily::Monospace,
             code_font,
             f32::INFINITY,
             &[],
@@ -458,17 +471,20 @@ impl<'a> PreviewRenderer<'a> {
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
-                    .id_salt(("md_code_block", code.len(), self.code_block_lang.clone()))
+                    .id_salt(("md_code_block", block_idx))
                     .show(ui, |ui| {
                         ui.label(job);
                     });
             });
     }
 
-    fn render_table(&self, ui: &mut Ui) {
+    fn render_table(&mut self, ui: &mut Ui) {
         if self.table_rows.is_empty() {
             return;
         }
+        let tbl_idx = self.table_index;
+        self.table_index += 1;
+
         let header_bg = self.code_bg;
         let border = self.code_border;
         let text_color = self.text_color;
@@ -480,35 +496,31 @@ impl<'a> PreviewRenderer<'a> {
             .corner_radius(CornerRadius::same(4))
             .inner_margin(Margin::same(6))
             .show(ui, |ui| {
-                egui::Grid::new((
-                    "md_table",
-                    self.table_rows.len(),
-                    self.table_rows[0].1.len(),
-                ))
-                .striped(true)
-                .spacing([14.0, 6.0])
-                .show(ui, |ui| {
-                    for (is_header, cells) in &self.table_rows {
-                        for cell in cells {
-                            if *is_header {
-                                Frame::new()
-                                    .fill(header_bg)
-                                    .inner_margin(Margin::symmetric(4, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(cell)
-                                                .strong()
-                                                .size(size)
-                                                .color(heading_color),
-                                        );
-                                    });
-                            } else {
-                                ui.label(RichText::new(cell).size(size).color(text_color));
+                egui::Grid::new(("md_table", tbl_idx))
+                    .striped(true)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for (is_header, cells) in &self.table_rows {
+                            for cell in cells {
+                                if *is_header {
+                                    Frame::new()
+                                        .fill(header_bg)
+                                        .inner_margin(Margin::symmetric(4, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(cell)
+                                                    .strong()
+                                                    .size(size)
+                                                    .color(heading_color),
+                                            );
+                                        });
+                                } else {
+                                    ui.label(RichText::new(cell).size(size).color(text_color));
+                                }
                             }
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
             });
     }
 }

@@ -12,6 +12,7 @@ pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -20,8 +21,7 @@ use std::time::{Duration, Instant};
 use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
 
 use crate::document::{
-    char_index_to_line_col, char_to_byte_index, line_to_char_index, DiskFingerprint, Document,
-    LineEnding, TextEncoding,
+    char_to_byte_index, line_to_char_index, DiskFingerprint, Document, LineEnding, TextEncoding,
 };
 use crate::ipc::SingleInstanceServer;
 use crate::plugins::manager::PluginManager;
@@ -65,7 +65,6 @@ const DEFAULT_FONT_SIZE: f32 = 14.0;
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(1200);
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const DISK_POLL_INTERVAL: Duration = Duration::from_secs(2);
-const IPC_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 /// Results delivered from non-blocking worker threads (WASM plugin runs & registry fetches).
 enum BgTaskResult {
@@ -260,11 +259,11 @@ impl NotepadRsApp {
             if end <= start {
                 return None;
             }
-            let b_start = char_to_byte_index(&doc.content, start);
-            let b_end = char_to_byte_index(&doc.content, end);
+            let b_start = doc.char_to_byte(start);
+            let b_end = doc.char_to_byte(end);
             Some(doc.content[b_start..b_end].to_owned())
         });
-        let (line, col) = char_index_to_line_col(&doc.content, doc.cursor_char_index);
+        let (line, col) = doc.char_to_line_col(doc.cursor_char_index);
         let input = PluginInput {
             document_text: doc.content.clone(),
             selection_text,
@@ -305,15 +304,16 @@ impl NotepadRsApp {
                             }
                         }
 
+                        let mut new_selection: Option<(usize, usize)> = None;
                         let updated = match target {
                             OutputTarget::ReplaceSelection => {
                                 if let Some((start_char, end_char)) = selection_range {
+                                    let b_start = self.documents[doc_idx].char_to_byte(start_char);
+                                    let b_end = self.documents[doc_idx].char_to_byte(end_char);
                                     let mut text = self.documents[doc_idx].content.clone();
-                                    let b_start = char_to_byte_index(&text, start_char);
-                                    let b_end = char_to_byte_index(&text, end_char);
                                     text.replace_range(b_start..b_end, &new_text);
                                     let new_end = start_char + new_text.chars().count();
-                                    self.set_pending_cursor_for_focused_pane((start_char, new_end));
+                                    new_selection = Some((start_char, new_end));
                                     text
                                 } else {
                                     new_text
@@ -321,7 +321,19 @@ impl NotepadRsApp {
                             }
                             OutputTarget::ReplaceDocument => new_text,
                         };
-                        self.documents[doc_idx].apply_edit(updated, None);
+                        self.documents[doc_idx].apply_edit(updated, new_selection.map(|(_, e)| e));
+                        if let Some(sel) = new_selection {
+                            if self.settings.split_view
+                                && self.split_tab == Some(doc_idx)
+                                && self.active_pane == EditorPane::Right
+                            {
+                                self.pending_right_cursor = Some(sel);
+                            } else if self.active_tab == doc_idx {
+                                self.pending_left_cursor = Some(sel);
+                            } else if self.settings.split_view && self.split_tab == Some(doc_idx) {
+                                self.pending_right_cursor = Some(sel);
+                            }
+                        }
                         self.mark_session_dirty();
                         if self.find_state.open {
                             self.refresh_search();
@@ -662,10 +674,10 @@ impl NotepadRsApp {
 
         // If already open, switch to that tab.
         if let Some(existing_idx) = self.documents.iter().position(|d| {
-            d.path
+            d.canonical_path
                 .as_ref()
-                .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == canonical)
-                .unwrap_or(false)
+                .or(d.path.as_ref())
+                .is_some_and(|p| *p == canonical)
         }) {
             self.active_tab = existing_idx;
             self.active_pane = EditorPane::Left;
@@ -1026,15 +1038,14 @@ impl NotepadRsApp {
         }
 
         // Sync any open clean tabs whose backing files were just modified on disk.
-        let modified_canon: Vec<PathBuf> = report
+        let modified_canon: HashSet<PathBuf> = report
             .modified_paths
             .iter()
             .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
             .collect();
         for doc in &mut self.documents {
-            if let Some(ref doc_path) = doc.path {
-                let canon = doc_path.canonicalize().unwrap_or_else(|_| doc_path.clone());
-                if modified_canon.contains(&canon) {
+            if let Some(canon) = doc.canonical_path.as_ref().or(doc.path.as_ref()) {
+                if modified_canon.contains(canon) {
                     if !doc.is_dirty {
                         let _ = doc.reload_from_disk();
                     } else {
@@ -1156,8 +1167,8 @@ impl NotepadRsApp {
         if end <= start {
             return None;
         }
-        let b_start = char_to_byte_index(&doc.content, start);
-        let b_end = char_to_byte_index(&doc.content, end);
+        let b_start = doc.char_to_byte(start);
+        let b_end = doc.char_to_byte(end);
         Some(doc.content[b_start..b_end].to_owned())
     }
 
@@ -1639,7 +1650,7 @@ impl NotepadRsApp {
             return;
         }
 
-        let max_line = self.active_doc().stats().line_count;
+        let max_line = self.active_doc().line_count();
         let mut open = true;
         let mut jump_target = None;
 
@@ -1671,7 +1682,7 @@ impl NotepadRsApp {
             self.goto_line_open = false;
         }
         if let Some(target_line) = jump_target {
-            let char_idx = line_to_char_index(&self.active_doc().content, target_line);
+            let char_idx = self.active_doc().line_to_char(target_line);
             self.set_pending_cursor_for_focused_pane((char_idx, char_idx));
             self.goto_line_open = false;
         }
@@ -1876,16 +1887,17 @@ impl eframe::App for NotepadRsApp {
 
         // 4. Bottom Status Bar
         let notice = self.current_notice().map(str::to_owned);
-        let languages: Vec<String> = self.highlighter.languages().to_vec();
+        let focused_idx = self.focused_doc_idx();
         let sidebar_open = self.settings.show_sidebar;
         let split_view = self.settings.split_view;
         let markdown_preview = self.settings.markdown_preview;
+        let font_size = self.settings.font_size;
         let status_action = egui::Panel::bottom("notepadrs_status_bar")
             .show(ui, |ui| {
                 show_status_bar(
-                    self.active_doc(),
-                    &languages,
-                    self.settings.font_size,
+                    &self.documents[focused_idx],
+                    self.highlighter.languages(),
+                    font_size,
                     sidebar_open,
                     split_view,
                     markdown_preview,
@@ -2019,8 +2031,6 @@ impl eframe::App for NotepadRsApp {
         // 7. Right Live Markdown Preview Pane (optional)
         if self.settings.markdown_preview {
             let focused_idx = self.focused_doc_idx();
-            let preview_title = self.documents[focused_idx].title.clone();
-            let preview_markdown = self.documents[focused_idx].content.clone();
             let dark_mode = self.settings.dark_mode;
             let font_size = self.settings.font_size;
 
@@ -2030,9 +2040,10 @@ impl eframe::App for NotepadRsApp {
                 .default_size(420.0)
                 .min_size(220.0)
                 .show(ui, |ui| {
+                    let doc = &self.documents[focused_idx];
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("Markdown Preview — {preview_title}"))
+                            RichText::new(format!("Markdown Preview — {}", doc.title))
                                 .strong()
                                 .size(12.0),
                         );
@@ -2048,9 +2059,10 @@ impl eframe::App for NotepadRsApp {
                     });
                     ui.separator();
                     show_markdown_preview(
-                        &preview_markdown,
+                        &doc.content,
                         &mut self.highlighter,
                         dark_mode,
+                        &self.settings.syntax_theme,
                         font_size,
                         ui,
                     )
@@ -2082,11 +2094,6 @@ impl eframe::App for NotepadRsApp {
         let font_size = self.settings.font_size;
         let tab_width = self.settings.tab_width;
         let insert_spaces = self.settings.insert_spaces;
-        let matches: Vec<_> = if self.find_state.open {
-            self.find_state.result.matches.clone()
-        } else {
-            Vec::new()
-        };
         let active_match = if self.find_state.open {
             self.find_state.active_match
         } else {
@@ -2107,7 +2114,6 @@ impl eframe::App for NotepadRsApp {
                 .map(|(i, d)| (i, d.title.clone(), d.is_dirty))
                 .collect();
             let right_focused = self.active_pane == EditorPane::Right;
-            let right_matches: &[_] = if right_focused { &matches } else { &[] };
             let right_active_match = if right_focused { active_match } else { None };
 
             let mut select_right_tab = None;
@@ -2168,6 +2174,11 @@ impl eframe::App for NotepadRsApp {
                     });
                     ui.separator();
 
+                    let right_matches: &[_] = if self.find_state.open && right_focused {
+                        &self.find_state.result.matches
+                    } else {
+                        &[]
+                    };
                     let doc = &mut self.documents[right_idx];
                     show_editor(
                         "right",
@@ -2217,12 +2228,20 @@ impl eframe::App for NotepadRsApp {
 
         // 9. Central (Primary / Left) Code Editor + Line Number Gutter
         let left_focused = !self.settings.split_view || self.active_pane == EditorPane::Left;
-        let left_matches: &[_] = if left_focused { &matches } else { &[] };
-        let left_active_match = if left_focused { active_match } else { None };
+        let left_active_match = if left_focused && self.find_state.open {
+            self.find_state.active_match
+        } else {
+            None
+        };
 
         let editor_res = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
             .show(ui, |ui| {
+                let left_matches: &[_] = if self.find_state.open && left_focused {
+                    &self.find_state.result.matches
+                } else {
+                    &[]
+                };
                 let doc = &mut self.documents[self.active_tab];
                 show_editor(
                     "left",
@@ -2358,14 +2377,13 @@ impl eframe::App for NotepadRsApp {
         self.show_goto_line_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
 
-        // Request gentle wake-ups for pending autosaves, running background workers, IPC, or disk checks.
+        // Request gentle wake-ups for pending autosaves, running background workers, or disk checks.
+        // Single-instance IPC uses an event-driven `ctx.request_repaint()` hook (zero idle polling).
         if self.plugin_running || self.plugin_manager_ui.busy_status.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else if self.ipc_server.is_some() {
-            ctx.request_repaint_after(IPC_POLL_INTERVAL);
         } else if self.session_dirty {
             ctx.request_repaint_after(SESSION_DEBOUNCE);
-        } else if self.documents.iter().any(|d| d.path.is_some()) {
+        } else if self.active_doc().path.is_some() {
             ctx.request_repaint_after(DISK_POLL_INTERVAL);
         }
     }
