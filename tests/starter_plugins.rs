@@ -430,3 +430,140 @@ fn starter_wasm_plugins_execute_end_to_end_when_built() {
     );
     assert_eq!(csv_bad_diag.diagnostics[0].line, 3);
 }
+
+#[test]
+fn build_registry_cli_signs_verified_plugins_and_rejects_unsigned() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_notepadrs-plugin-sign");
+    let tmp = tempdir().unwrap();
+    let author_key = tmp.path().join("author.key");
+    let reg_key = tmp.path().join("registry.key");
+    let plugins_dir = tmp.path().join("dist");
+    let sample_dir = plugins_dir.join("sample-tools");
+    fs::create_dir_all(&sample_dir).unwrap();
+
+    // Generate separate author & registry keys
+    assert!(Command::new(bin)
+        .args(["keygen", author_key.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new(bin)
+        .args(["keygen", reg_key.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+
+    let pk_out = Command::new(bin)
+        .args(["pubkey", reg_key.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(pk_out.status.success());
+    let reg_pubkey = String::from_utf8(pk_out.stdout).unwrap().trim().to_owned();
+    assert_eq!(reg_pubkey.len(), 64);
+
+    // Create a minimal valid binary WASM module and manifest (initially unsigned)
+    let wasm_bytes = wat::parse_str("(module (memory (export \"memory\") 1))").unwrap();
+    fs::write(sample_dir.join("plugin.wasm"), &wasm_bytes).unwrap();
+    fs::write(
+        sample_dir.join("plugin.toml"),
+        r#"
+id = "io.notepadrs.sample-tools"
+name = "Sample Tools"
+version = "0.1.0"
+author = "NotepadRS"
+description = "Minimal test plugin"
+wasm = "plugin.wasm"
+capabilities = ["ui:status_notice"]
+
+[[commands]]
+id = "ping"
+title = "Ping"
+export = "cmd_ping"
+"#,
+    )
+    .unwrap();
+
+    let reg_out = tmp.path().join("registry.json");
+
+    // 1. Adversarial check: build-registry MUST fail closed when any plugin is unsigned!
+    let unsigned_status = Command::new(bin)
+        .args([
+            "build-registry",
+            "--registry-id",
+            "io.notepadrs.test",
+            "--name",
+            "Test Registry",
+            "--sequence",
+            "1",
+            "--base-url",
+            "https://github.com/chernobog/notepadrs/releases/download/v0.1.0",
+            "--flat-assets",
+            "--plugins-dir",
+            plugins_dir.to_str().unwrap(),
+            "--key",
+            reg_key.to_str().unwrap(),
+            "--out",
+            reg_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(!unsigned_status.success());
+    assert!(!reg_out.exists());
+
+    // 2. Sign the plugin with the author key, then build & sign registry.json with the registry key
+    assert!(Command::new(bin)
+        .args([
+            "sign",
+            sample_dir.to_str().unwrap(),
+            author_key.to_str().unwrap()
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    let built = Command::new(bin)
+        .args([
+            "build-registry",
+            "--registry-id",
+            "io.notepadrs.test",
+            "--name",
+            "Test Registry",
+            "--sequence",
+            "1",
+            "--base-url",
+            "https://github.com/chernobog/notepadrs/releases/download/v0.1.0",
+            "--flat-assets",
+            "--source-repo",
+            "https://github.com/chernobog/notepadrs",
+            "--plugins-dir",
+            plugins_dir.to_str().unwrap(),
+            "--key",
+            reg_key.to_str().unwrap(),
+            "--out",
+            reg_out.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    // 3. Verify the generated registry with both CLI and library verifier
+    assert!(Command::new(bin)
+        .args(["verify-registry", reg_out.to_str().unwrap(), &reg_pubkey])
+        .status()
+        .unwrap()
+        .success());
+
+    let parsed: SignedRegistryIndex = serde_json::from_slice(&fs::read(&reg_out).unwrap()).unwrap();
+    verify_registry_index(&parsed, &reg_pubkey, 1, now_unix_secs()).unwrap();
+    assert_eq!(parsed.entries.len(), 1);
+    assert_eq!(
+        parsed.entries[0].manifest_url,
+        "https://github.com/chernobog/notepadrs/releases/download/v0.1.0/sample-tools-plugin.toml"
+    );
+    assert_eq!(
+        parsed.entries[0].wasm_url,
+        "https://github.com/chernobog/notepadrs/releases/download/v0.1.0/sample-tools-plugin.wasm"
+    );
+}

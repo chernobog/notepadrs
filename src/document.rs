@@ -270,6 +270,8 @@ pub struct Document {
     pub externally_modified: bool,
     /// 1-based bookmarked line numbers (Notepad++ `Ctrl+F2` / `F2`).
     pub bookmarks: BTreeSet<usize>,
+    /// When true, bypasses the read-only Virtualized Large-File Viewer for files above the threshold.
+    pub force_full_editor: bool,
     rope: Rope,
     rope_revision: u64,
     cached_word_count: usize,
@@ -309,6 +311,7 @@ impl Document {
             disk_fingerprint: None,
             externally_modified: false,
             bookmarks: BTreeSet::new(),
+            force_full_editor: false,
             rope: Rope::new(),
             rope_revision: 0,
             cached_word_count: 0,
@@ -351,6 +354,7 @@ impl Document {
             disk_fingerprint,
             externally_modified: false,
             bookmarks,
+            force_full_editor: false,
             rope,
             rope_revision: 0,
             cached_word_count,
@@ -414,6 +418,7 @@ impl Document {
             disk_fingerprint,
             externally_modified: false,
             bookmarks: BTreeSet::new(),
+            force_full_editor: false,
             rope,
             rope_revision: 0,
             cached_word_count,
@@ -482,6 +487,29 @@ impl Document {
             self.rope.line_to_char(line_0)
         } else {
             line_to_char_index(&self.content, line_1based)
+        }
+    }
+
+    /// Fast O(log N) retrieval of a 0-based line without its trailing newline.
+    pub fn rope_line(&self, line_0based: usize) -> Option<String> {
+        if self.rope_is_current() {
+            if line_0based >= self.rope.len_lines() {
+                return None;
+            }
+            let slice = self.rope.line(line_0based);
+            let mut s = slice.to_string();
+            if s.ends_with('\n') {
+                s.pop();
+            }
+            if s.ends_with('\r') {
+                s.pop();
+            }
+            Some(s)
+        } else {
+            self.content
+                .split('\n')
+                .nth(line_0based)
+                .map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned())
         }
     }
 
@@ -896,6 +924,277 @@ pub fn auto_indent_newline(
     (out, new_caret)
 }
 
+fn line_block_byte_bounds(text: &str, range: (usize, usize)) -> (usize, usize, usize, usize) {
+    let (start_char, end_char) = (range.0.min(range.1), range.0.max(range.1));
+    let b_start = char_to_byte_index(text, start_char);
+    let b_end = char_to_byte_index(text, end_char);
+    let block_start = text[..b_start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let effective_end = if b_end > block_start && text.as_bytes().get(b_end - 1) == Some(&b'\n') {
+        b_end - 1
+    } else {
+        b_end
+    };
+    let block_end = text[effective_end..]
+        .find('\n')
+        .map(|i| effective_end + i)
+        .unwrap_or(text.len());
+    (start_char, end_char, block_start, block_end)
+}
+
+/// Moves the active line (or every line spanned by `range`) one line upward,
+/// returning the updated text and shifted `(start_char, end_char)` selection/caret range.
+pub fn move_lines_up(text: &str, range: (usize, usize)) -> (String, (usize, usize)) {
+    let (start_char, end_char, block_start, block_end) = line_block_byte_bounds(text, range);
+    if block_start == 0 {
+        return (text.to_owned(), (start_char, end_char));
+    }
+
+    let prev_line_end = block_start - 1;
+    let prev_line_start = text[..prev_line_end]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let prev_line = &text[prev_line_start..prev_line_end];
+    let block = &text[block_start..block_end];
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..prev_line_start]);
+    out.push_str(block);
+    out.push('\n');
+    out.push_str(prev_line);
+    out.push_str(&text[block_end..]);
+
+    let delta_chars = prev_line.chars().count() + 1;
+    (
+        out,
+        (
+            start_char.saturating_sub(delta_chars),
+            end_char.saturating_sub(delta_chars),
+        ),
+    )
+}
+
+/// Moves the active line (or every line spanned by `range`) one line downward,
+/// returning the updated text and shifted `(start_char, end_char)` selection/caret range.
+pub fn move_lines_down(text: &str, range: (usize, usize)) -> (String, (usize, usize)) {
+    let (start_char, end_char, block_start, block_end) = line_block_byte_bounds(text, range);
+    if block_end >= text.len() {
+        return (text.to_owned(), (start_char, end_char));
+    }
+
+    let next_line_start = block_end + 1;
+    let next_line_end = text[next_line_start..]
+        .find('\n')
+        .map(|i| next_line_start + i)
+        .unwrap_or(text.len());
+    let next_line = &text[next_line_start..next_line_end];
+    let block = &text[block_start..block_end];
+
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..block_start]);
+    out.push_str(next_line);
+    out.push('\n');
+    out.push_str(block);
+    out.push_str(&text[next_line_end..]);
+
+    let delta_chars = next_line.chars().count() + 1;
+    (out, (start_char + delta_chars, end_char + delta_chars))
+}
+
+/// Maps a `syntect` language name to its single-line comment prefix.
+pub fn line_comment_prefix(language: &str) -> Option<&'static str> {
+    let lower = language.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "plain text" || lower.starts_with("markdown") {
+        return None;
+    }
+    if lower.contains("html") || lower.contains("xml") || lower.contains("svg") {
+        return None;
+    }
+    if lower.starts_with("rust")
+        || lower == "c"
+        || lower.starts_with("c++")
+        || lower.starts_with("c#")
+        || lower.starts_with("java")
+        || lower.starts_with("javascript")
+        || lower.starts_with("typescript")
+        || lower.starts_with("go")
+        || lower.starts_with("swift")
+        || lower.starts_with("kotlin")
+        || lower.starts_with("scala")
+        || lower.starts_with("dart")
+        || lower.starts_with("php")
+        || lower.starts_with("objective-c")
+        || lower.starts_with("groovy")
+        || lower.starts_with("zig")
+        || lower.starts_with("scss")
+        || lower.starts_with("less")
+        || lower == "d"
+        || lower == "json"
+    {
+        return Some("//");
+    }
+    if lower.starts_with("python")
+        || lower.starts_with("ruby")
+        || lower.starts_with("shell")
+        || lower.starts_with("bash")
+        || lower.starts_with("sh")
+        || lower.starts_with("yaml")
+        || lower.starts_with("toml")
+        || lower.starts_with("perl")
+        || lower == "r"
+        || lower.starts_with("dockerfile")
+        || lower.starts_with("makefile")
+        || lower.starts_with("ini")
+        || lower.starts_with("properties")
+        || lower.starts_with("powershell")
+        || lower.starts_with("cmake")
+        || lower.starts_with("elixir")
+        || lower.starts_with("nix")
+        || lower.starts_with("gitignore")
+    {
+        return Some("#");
+    }
+    if lower.starts_with("sql")
+        || lower.starts_with("lua")
+        || lower.starts_with("haskell")
+        || lower.starts_with("ada")
+        || lower.starts_with("elm")
+        || lower.starts_with("vhdl")
+    {
+        return Some("--");
+    }
+    if lower.starts_with("lisp")
+        || lower.starts_with("clojure")
+        || lower.starts_with("scheme")
+        || lower.starts_with("assembly")
+        || lower.starts_with("nasm")
+    {
+        return Some(";");
+    }
+    if lower.starts_with("tex")
+        || lower.starts_with("latex")
+        || lower.starts_with("erlang")
+        || lower.starts_with("matlab")
+    {
+        return Some("%");
+    }
+    None
+}
+
+/// Toggles single-line comments on every line spanned by `range` for the active syntax language.
+/// If every non-blank line already starts with the comment prefix (after indentation), uncomments;
+/// otherwise comments at the minimum common indentation column.
+pub fn toggle_line_comment(
+    text: &str,
+    range: (usize, usize),
+    language: &str,
+) -> (String, (usize, usize)) {
+    let (start_char, end_char, block_start, block_end) = line_block_byte_bounds(text, range);
+    let Some(prefix) = line_comment_prefix(language) else {
+        return (text.to_owned(), (start_char, end_char));
+    };
+
+    let block = &text[block_start..block_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+
+    let uncomment = !non_empty.is_empty()
+        && non_empty
+            .iter()
+            .all(|l| l.trim_start_matches([' ', '\t']).starts_with(prefix));
+
+    let prefix_chars = prefix.chars().count();
+    let mut new_block = String::with_capacity(block.len() + lines.len() * (prefix.len() + 1));
+    let mut first_line_delta: isize = 0;
+    let mut total_delta: isize = 0;
+
+    if uncomment {
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > 0 {
+                new_block.push('\n');
+            }
+            if line.trim().is_empty() {
+                new_block.push_str(line);
+                continue;
+            }
+            let ws_bytes = line
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            let rest = &line[ws_bytes..];
+            if let Some(after_prefix) = rest.strip_prefix(prefix) {
+                let (stripped, removed_chars) =
+                    if let Some(after_space) = after_prefix.strip_prefix(' ') {
+                        (after_space, prefix_chars + 1)
+                    } else {
+                        (after_prefix, prefix_chars)
+                    };
+                new_block.push_str(&line[..ws_bytes]);
+                new_block.push_str(stripped);
+                let delta = -(removed_chars as isize);
+                if idx == 0 {
+                    first_line_delta = delta;
+                }
+                total_delta += delta;
+            } else {
+                new_block.push_str(line);
+            }
+        }
+    } else {
+        let min_indent = non_empty
+            .iter()
+            .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+            .min()
+            .unwrap_or(0);
+        let all_blank = non_empty.is_empty();
+
+        for (idx, line) in lines.iter().enumerate() {
+            if idx > 0 {
+                new_block.push('\n');
+            }
+            if !all_blank && line.trim().is_empty() {
+                new_block.push_str(line);
+                continue;
+            }
+            let split_at = if all_blank {
+                0
+            } else {
+                min_indent.min(line.len())
+            };
+            new_block.push_str(&line[..split_at]);
+            new_block.push_str(prefix);
+            new_block.push(' ');
+            new_block.push_str(&line[split_at..]);
+            let delta = (prefix_chars + 1) as isize;
+            if idx == 0 {
+                first_line_delta = delta;
+            }
+            total_delta += delta;
+        }
+    }
+
+    let mut out = String::with_capacity(
+        (text.len() as isize + total_delta).max(0) as usize + lines.len() * 2,
+    );
+    out.push_str(&text[..block_start]);
+    out.push_str(&new_block);
+    out.push_str(&text[block_end..]);
+
+    let first_line_start_char = byte_to_char_index(text, block_start);
+    let new_start =
+        (start_char as isize + first_line_delta).max(first_line_start_char as isize) as usize;
+    let new_end = if start_char == end_char {
+        new_start
+    } else {
+        (end_char as isize + total_delta).max(new_start as isize) as usize
+    };
+    (out, (new_start, new_end))
+}
+
 /// Finds the byte offsets `(open_byte, close_byte)` of a matching bracket pair (`()`, `[]`, `{}`)
 /// adjacent to `cursor_char` (checking the character right before or right at the cursor).
 pub fn find_matching_bracket(text: &str, cursor_char: usize) -> Option<(usize, usize)> {
@@ -1306,5 +1605,65 @@ mod tests {
         // Reload is undoable!
         doc.perform_undo();
         assert_eq!(doc.content, "v1");
+    }
+
+    #[test]
+    fn move_lines_up_and_down_clamps_boundaries_and_moves_blocks() {
+        let src = "one\ntwo\nthree\nfour";
+        // Moving first line up is a no-op
+        let (unchanged, rng) = move_lines_up(src, (1, 1));
+        assert_eq!(unchanged, src);
+        assert_eq!(rng, (1, 1));
+
+        // Moving last line down is a no-op
+        let (unchanged_end, rng_end) = move_lines_down(src, (15, 15));
+        assert_eq!(unchanged_end, src);
+        assert_eq!(rng_end, (15, 15));
+
+        // Move lines 2..=3 ("two\nthree") up above "one"
+        let (moved_up, up_rng) = move_lines_up(src, (4, 12));
+        assert_eq!(moved_up, "two\nthree\none\nfour");
+        assert_eq!(up_rng, (0, 8));
+
+        // Move them right back down
+        let (moved_down, down_rng) = move_lines_down(&moved_up, up_rng);
+        assert_eq!(moved_down, src);
+        assert_eq!(down_rng, (4, 12));
+    }
+
+    #[test]
+    fn toggle_line_comment_round_trips_across_languages() {
+        let rust_code = "fn main() {\n    let a = 1;\n\n    let b = 2;\n}";
+        // Select lines 2..=4 (mixed blank line + indented lines)
+        let (commented, rng) = toggle_line_comment(rust_code, (16, 40), "Rust");
+        assert_eq!(
+            commented,
+            "fn main() {\n    // let a = 1;\n\n    // let b = 2;\n}"
+        );
+        let (uncommented, _) = toggle_line_comment(&commented, rng, "Rust");
+        assert_eq!(uncommented, rust_code);
+
+        // Python `#` and SQL `--`
+        let (py, py_rng) = toggle_line_comment("x = 1\ny = 2", (0, 10), "Python");
+        assert_eq!(py, "# x = 1\n# y = 2");
+        let (py_back, _) = toggle_line_comment(&py, py_rng, "Python");
+        assert_eq!(py_back, "x = 1\ny = 2");
+
+        let (sql, _) = toggle_line_comment("SELECT 1;", (0, 0), "SQL");
+        assert_eq!(sql, "-- SELECT 1;");
+
+        // Plain Text has no single-line prefix -> unchanged
+        let (plain, _) = toggle_line_comment("hello", (0, 0), "Plain Text");
+        assert_eq!(plain, "hello");
+    }
+
+    #[test]
+    fn rope_line_handles_utf8_and_bounds() {
+        let mut doc = Document::new_untitled(1, 1);
+        doc.apply_edit("héllo\n🦀 rust\nlast".to_owned(), Some(0));
+        assert_eq!(doc.rope_line(0).as_deref(), Some("héllo"));
+        assert_eq!(doc.rope_line(1).as_deref(), Some("🦀 rust"));
+        assert_eq!(doc.rope_line(2).as_deref(), Some("last"));
+        assert_eq!(doc.rope_line(3), None);
     }
 }

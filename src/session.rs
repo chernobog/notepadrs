@@ -37,6 +37,9 @@ impl EditorFontFamily {
     }
 }
 
+/// Maximum number of recent file paths persisted in `session.json`.
+pub const MAX_RECENT_FILES: usize = 15;
+
 /// Persisted UI preferences saved alongside open tabs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -53,6 +56,8 @@ pub struct AppSettings {
     pub insert_spaces: bool,
     pub syntax_theme: String,
     pub font_family: EditorFontFamily,
+    pub show_whitespace: bool,
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Default for AppSettings {
@@ -70,8 +75,42 @@ impl Default for AppSettings {
             insert_spaces: true,
             syntax_theme: "Auto".to_owned(),
             font_family: EditorFontFamily::Monospace,
+            show_whitespace: false,
+            recent_files: Vec::new(),
         }
     }
+}
+
+impl AppSettings {
+    /// Adds a path to the front of `recent_files`, deduplicating and capping at `MAX_RECENT_FILES`.
+    pub fn record_recent_file(&mut self, path: PathBuf) {
+        if !is_safe_recent_path(&path) {
+            return;
+        }
+        self.recent_files.retain(|p| p != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    /// Removes invalid or over-limit entries after deserializing from disk.
+    pub fn sanitize(&mut self) {
+        self.recent_files.retain(|p| is_safe_recent_path(p));
+        let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
+        for path in self.recent_files.drain(..) {
+            if !deduped.contains(&path) {
+                deduped.push(path);
+                if deduped.len() >= MAX_RECENT_FILES {
+                    break;
+                }
+            }
+        }
+        self.recent_files = deduped;
+    }
+}
+
+fn is_safe_recent_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    !raw.is_empty() && !raw.chars().any(|c| c == '\0' || c.is_control())
 }
 
 /// Serialized representation of a single open tab.
@@ -266,13 +305,15 @@ impl SessionStore {
 
         let active_tab = state.active_tab.min(documents.len().saturating_sub(1));
         let max_id = documents.iter().map(|d| d.id).max().unwrap_or(0);
+        let mut settings = state.settings;
+        settings.sanitize();
 
         Some(RestoredSession {
             documents,
             active_tab,
             next_tab_id: state.next_tab_id.max(max_id + 1),
             next_untitled_number: state.next_untitled_number.max(1),
-            settings: state.settings,
+            settings,
         })
     }
 }
@@ -319,13 +360,17 @@ mod tests {
         dirty_doc.content = "# Original\nUpdated in memory!".to_owned();
         dirty_doc.is_dirty = true;
 
-        let settings = AppSettings {
+        let mut settings = AppSettings {
             word_wrap: true,
             dark_mode: false,
             font_size: 16.0,
             show_line_numbers: true,
+            show_whitespace: true,
             ..Default::default()
         };
+        settings.record_recent_file(disk_path.clone());
+        settings.record_recent_file(dirty_path.clone());
+        settings.record_recent_file(disk_path.clone()); // moves to front without duplicate
 
         store
             .save(&[scratch, disk_doc, dirty_doc], 2, 4, 2, &settings)
@@ -338,6 +383,8 @@ mod tests {
         assert!(restored.settings.word_wrap);
         assert!(!restored.settings.dark_mode);
         assert_eq!(restored.settings.font_size, 16.0);
+        assert!(restored.settings.show_whitespace);
+        assert_eq!(restored.settings.recent_files, vec![disk_path, dirty_path]);
 
         assert_eq!(
             restored.documents[0].content,
@@ -351,6 +398,23 @@ mod tests {
             "# Original\nUpdated in memory!"
         );
         assert!(restored.documents[2].is_dirty);
+    }
+
+    #[test]
+    fn recent_files_enforces_cap_and_rejects_control_chars() {
+        let mut settings = AppSettings::default();
+        settings.record_recent_file(PathBuf::from("bad\0path.txt"));
+        settings.record_recent_file(PathBuf::from("bad\npath.txt"));
+        assert!(settings.recent_files.is_empty());
+
+        for i in 0..(MAX_RECENT_FILES + 5) {
+            settings.record_recent_file(PathBuf::from(format!("/tmp/file_{i}.txt")));
+        }
+        assert_eq!(settings.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(
+            settings.recent_files[0],
+            PathBuf::from(format!("/tmp/file_{}.txt", MAX_RECENT_FILES + 4))
+        );
     }
 
     #[test]

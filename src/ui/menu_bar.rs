@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use egui::Ui;
 
 use crate::document::{LineEnding, TextEncoding};
@@ -9,6 +11,9 @@ pub enum MenuAction {
     NewTab,
     OpenFiles,
     OpenFolder,
+    ReopenClosedTab,
+    OpenRecentFile(PathBuf),
+    ClearRecentFiles,
     Save,
     SaveAs,
     SaveAll,
@@ -18,6 +23,9 @@ pub enum MenuAction {
     Exit,
     Undo,
     Redo,
+    MoveLinesUp,
+    MoveLinesDown,
+    ToggleLineComment,
     TrimTrailingWhitespace,
     DuplicateCurrentLine,
     OpenFind,
@@ -26,6 +34,8 @@ pub enum MenuAction {
     FindPrev,
     FindInOpenTabs,
     FindInFiles,
+    CompareWithSaved,
+    CompareTabs,
     OpenQuickSwitcher,
     OpenCommandPalette,
     OpenGotoLine,
@@ -42,6 +52,7 @@ pub enum MenuAction {
     ToggleDiagnostics,
     ToggleWordWrap,
     ToggleLineNumbers,
+    ToggleShowWhitespace,
     ToggleDarkMode,
     ZoomIn,
     ZoomOut,
@@ -65,10 +76,13 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
     let active_language = app.active_doc().language.clone();
     let word_wrap = app.settings.word_wrap;
     let show_line_numbers = app.settings.show_line_numbers;
+    let show_whitespace = app.settings.show_whitespace;
     let dark_mode = app.settings.dark_mode;
     let show_sidebar = app.settings.show_sidebar;
     let split_view = app.settings.split_view;
     let markdown_preview = app.settings.markdown_preview;
+    let has_closed_tabs = app.has_closed_tabs();
+    let recent_files = app.settings.recent_files.clone();
 
     egui::MenuBar::new().ui(ui, |ui| {
         ui.menu_button("File", |ui| {
@@ -90,6 +104,41 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 action = Some(MenuAction::OpenFolder);
                 ui.close();
             }
+            if ui
+                .add_enabled(
+                    has_closed_tabs,
+                    egui::Button::new("Reopen Closed Tab").shortcut_text("Ctrl+Shift+T"),
+                )
+                .clicked()
+            {
+                action = Some(MenuAction::ReopenClosedTab);
+                ui.close();
+            }
+            ui.menu_button("Recent Files", |ui| {
+                if recent_files.is_empty() {
+                    ui.add_enabled(false, egui::Button::new("(No recent files)"));
+                } else {
+                    for path in &recent_files {
+                        let label = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        if ui
+                            .button(label)
+                            .on_hover_text(path.display().to_string())
+                            .clicked()
+                        {
+                            action = Some(MenuAction::OpenRecentFile(path.clone()));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Clear Recent Files").clicked() {
+                        action = Some(MenuAction::ClearRecentFiles);
+                        ui.close();
+                    }
+                }
+            });
             ui.separator();
             if ui
                 .add(egui::Button::new("Save").shortcut_text("Ctrl+S"))
@@ -150,6 +199,27 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 ui.close();
             }
             ui.separator();
+            if ui
+                .add(egui::Button::new("Move Line Up").shortcut_text("Alt+Up"))
+                .clicked()
+            {
+                action = Some(MenuAction::MoveLinesUp);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Move Line Down").shortcut_text("Alt+Down"))
+                .clicked()
+            {
+                action = Some(MenuAction::MoveLinesDown);
+                ui.close();
+            }
+            if ui
+                .add(egui::Button::new("Toggle Line Comment").shortcut_text("Ctrl+/"))
+                .clicked()
+            {
+                action = Some(MenuAction::ToggleLineComment);
+                ui.close();
+            }
             if ui
                 .add(egui::Button::new("Duplicate Current Line").shortcut_text("Ctrl+D"))
                 .clicked()
@@ -222,6 +292,21 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
             }
             if ui.button("Find in Files...").clicked() {
                 action = Some(MenuAction::FindInFiles);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    app.active_doc().path.is_some(),
+                    egui::Button::new("Compare Active Tab with Saved"),
+                )
+                .clicked()
+            {
+                action = Some(MenuAction::CompareWithSaved);
+                ui.close();
+            }
+            if ui.button("Compare Two Tabs...").clicked() {
+                action = Some(MenuAction::CompareTabs);
                 ui.close();
             }
             ui.separator();
@@ -335,6 +420,11 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
             let mut line_nums = show_line_numbers;
             if ui.checkbox(&mut line_nums, "Show Line Numbers").changed() {
                 action = Some(MenuAction::ToggleLineNumbers);
+                ui.close();
+            }
+            let mut ws = show_whitespace;
+            if ui.checkbox(&mut ws, "Show Whitespace & EOL").changed() {
+                action = Some(MenuAction::ToggleShowWhitespace);
                 ui.close();
             }
             let mut dark = dark_mode;

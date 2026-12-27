@@ -8,6 +8,8 @@
     <string>NotepadRS</string>
     <key>CFBundleExecutable</key>
     <string>notepadrs</string>
+    <key>CFBundleIconFile</key>
+    <string>NotepadRS</string>
     <key>CFBundleIdentifier</key>
     <string>io.notepadrs.notepadrs</string>
     <key>CFBundleInfoDictionaryVersion</key>

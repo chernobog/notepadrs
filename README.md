@@ -4,12 +4,12 @@ A fast, lightweight, cross-platform evolution of **Notepad++** written in pure R
 
 ## Highlights
 
-- **Effortless Multi-Tab & Scratchpad Workflow**: Drag-to-reorder tabs, automatic atomic session & unsaved scratchpad restore, authenticated single-instance window handoff, and external file-change detection.
-- **Power-User Editing & Large-File Performance**: Synchronized `Rope` indexing, LRU-cached `syntect` syntax highlighting with selectable color themes (`Ctrl+,`), clickable gutter bookmarks (`Ctrl+F2` / `F2`), smart indentation, bracket matching, and bounded Undo/Redo.
-- **Modern Workspace**: Side-by-side Split View (`Ctrl+\`), collapsible Notes & Folder Sidebar (`Ctrl+B`), live GFM Markdown Preview with interactive checkboxes (`Ctrl+Shift+M`), fuzzy Quick Switcher (`Ctrl+P`), and unified Command Palette (`Ctrl+Shift+P`).
-- **Fast Search & Safe Bulk Replace**: Regex Find & Replace (`Ctrl+F` / `Ctrl+H`), Find & Replace in Open Tabs, and two-step preview-then-confirm Replace in Files (`Ctrl+Shift+F`) preserving encodings and line endings.
+- **Effortless Multi-Tab & Scratchpad Workflow**: Drag-to-reorder tabs, **Reopen Closed Tab (`Ctrl+Shift+T`)**, **Recent Files**, automatic atomic session & unsaved scratchpad restore, event-driven single-instance window handoff, and external file-change detection.
+- **Power-User Editing & Large-File Performance**: Synchronized `Rope` indexing, **Virtualized Large-File Fast Mode (4–64 MB)**, LRU-cached `syntect` syntax highlighting with selectable color themes (`Ctrl+,`), **Move Line Up/Down (`Alt+Up`/`Alt+Down`)**, **Toggle Line Comment (`Ctrl+/`)**, **Show Whitespace & EOL**, clickable gutter bookmarks (`Ctrl+F2` / `F2`), smart indentation, bracket matching, and bounded Undo/Redo.
+- **Modern Workspace & Built-In Compare**: Built-in side-by-side **Diff / Compare View** (compare against saved disk version or any two tabs), Split View (`Ctrl+\`), collapsible Notes & Folder Sidebar (`Ctrl+B`), live GFM Markdown Preview with interactive checkboxes (`Ctrl+Shift+M`), fuzzy Quick Switcher (`Ctrl+P`), and unified Command Palette (`Ctrl+Shift+P`).
+- **Fast Non-Blocking Search & Safe Bulk Replace**: Regex Find & Replace (`Ctrl+F` / `Ctrl+H`), Find & Replace in Open Tabs, and cancellable background Find & two-step Replace in Files (`Ctrl+Shift+F`) preserving encodings and line endings.
 - **Zero-Trust Sandboxed WASM Plugins & Signed Registries**: Pure-Rust `wasmi` interpreter (zero WASI/filesystem/network access, strict CPU fuel & memory caps), full-envelope Ed25519 signatures, lockfile pinning with TOCTOU checks, decentralized dual-key registries, and a side-by-side Capability Diff Viewer (`Ctrl+Shift+X`).
-- **Cross-Platform Native**: Runs on Linux, macOS, and Windows with UTF-8/UTF-16/Windows-1252 and LF/CRLF/CR round-tripping.
+- **Cross-Platform Native**: Runs on Linux, macOS (`NotepadRS.app`), and Windows (embedded `.ico`) with UTF-8/UTF-16/Windows-1252 and LF/CRLF/CR round-tripping.
 
 ## Quick Start
 
@@ -28,8 +28,8 @@ Full user and developer documentation lives in the **[NotepadRS Wiki](https://gi
 | Guide | Topics |
 |---|---|
 | **[Getting Started](https://github.com/chernobog/notepadrs/wiki/Getting-Started)** | Prebuilt archives, building from source, starter WASM plugins, CLI flags, and data locations |
-| **[Editor & Workspace Guide](https://github.com/chernobog/notepadrs/wiki/Editor-and-Workspace-Guide)** | Tabs, session restore, Preferences (`Ctrl+,`), Bookmarks, Split View, Sidebar, Markdown Preview, encodings & EOL |
-| **[Search & Navigation](https://github.com/chernobog/notepadrs/wiki/Search-and-Navigation)** | Command Palette, Quick Switcher, Find & Replace (Regex), Bulk Replace in Open Tabs/Files, Go to Line, Diagnostics |
+| **[Editor & Workspace Guide](https://github.com/chernobog/notepadrs/wiki/Editor-and-Workspace-Guide)** | Tabs, Reopen Closed Tabs, Recent Files, Preferences (`Ctrl+,`), Bookmarks, Move Lines, Comments, Whitespace, Large-File Fast Mode, Split View, Markdown Preview |
+| **[Search & Navigation](https://github.com/chernobog/notepadrs/wiki/Search-and-Navigation)** | Command Palette, Quick Switcher, Find & Replace (Regex), Non-Blocking Find/Replace in Files, Side-by-Side Diff/Compare, Go to Line, Diagnostics |
 | **[Keyboard Shortcuts](https://github.com/chernobog/notepadrs/wiki/Keyboard-Shortcuts)** | Complete Linux/Windows and macOS shortcut reference |
 | **[Plugin System & Security](https://github.com/chernobog/notepadrs/wiki/Plugin-System-and-Security)** | `wasmi` sandbox, Ed25519 verification, capabilities, Capability Diff Viewer, 4 starter plugins, Safe Mode |
 | **[Signed Registries & Distribution](https://github.com/chernobog/notepadrs/wiki/Signed-Registries-and-Distribution)** | Subscribing to signed catalogs, update checks, and hosting your own dual-key registry |
@@ -45,3 +45,7 @@ cargo test --all-targets
 ```
 
 Engineering and security standards for contributors live in [`GEMINI.md`](GEMINI.md) and **[Architecture & Troubleshooting](https://github.com/chernobog/notepadrs/wiki/Architecture-and-Troubleshooting)**.
+
+## License
+
+Dual-licensed under either **[MIT](LICENSE-MIT)** or **[Apache-2.0](LICENSE-APACHE)** at your option.

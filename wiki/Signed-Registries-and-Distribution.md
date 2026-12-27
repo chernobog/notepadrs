@@ -51,10 +51,9 @@ sequenceDiagram
 
 1. Open **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`).
 2. Switch to the **Signed Registries** tab.
-3. Expand **Add Signed Registry**, enter:
-   - **Name** (e.g., `My Team Plugins`; 1–128 printable characters)
-   - **Index URL / Path** pointing to `https://.../registry.json` (or a local signed `registry.json` path; non-`https://` remote URLs and duplicate registry sources are rejected immediately)
-   - **Pinned Public Key** (64 hex characters provided by the registry maintainer)
+3. Expand **Add Signed Registry**:
+   - **Official Starter Registry**: In signed GitHub Release builds, click **`+ Add Official Starter Registry`** (opt-in — zero network requests until clicked + refreshed) to pin `https://github.com/chernobog/notepadrs/releases/latest/download/registry.json` with its embedded Ed25519 public key. When building from source, click **Fill Official Registry URL** and paste the pinned public key from the GitHub Release notes.
+   - **Any Community / Private Registry**: Enter **Name** (1–128 printable characters), **Index URL / Path** (`https://.../registry.json` or a local signed `registry.json` path; non-`https://` remote URLs and duplicates are rejected), and **Pinned Public Key** (64 hex characters).
 4. Click **Add Registry**, then click **↻ Check for Updates / Refresh Catalogs**.
 5. NotepadRS summarizes available updates (`Updates available: N`), flags any pre-download **signer key mismatch**, and displays inline **`+ added` / `- removed` / `= unchanged`** capability diffs on updatable cards. Click **Download & Review** (or **Download Update & Review**).
 6. NotepadRS switches to the **Installed** tab—inspect the capability badges (or Side-by-Side Upgrade Diff) and click **Approve & Enable** (for new installs) or **Re-Approve & Pin** (for updates).
@@ -63,67 +62,47 @@ sequenceDiagram
 
 ## For Maintainers: Publishing Your Own Signed Registry
 
-You can host a signed registry on any static HTTPS server (like GitHub Pages or a GitHub repo's raw/release assets) using the bundled `notepadrs-plugin-sign` CLI.
+You can host a signed registry on any static HTTPS server (like GitHub Releases or GitHub Pages) using the bundled `notepadrs-plugin-sign` CLI.
 
 ### Step 1: Generate Separate Keys (Once)
 
-Keep your **author key** (for signing plugins) and **registry key** (for signing the catalog) separate, stored safely offline or in CI secrets:
+Keep your **author key** (for signing plugins) and **registry key** (for signing the catalog) separate, stored safely offline or in CI secrets (`PLUGIN_SIGNING_KEY` and `REGISTRY_SIGNING_KEY`):
 
 ```bash
 notepadrs-plugin-sign keygen author.key
 notepadrs-plugin-sign keygen registry.key
+# Print the public key for an existing secret key file at any time:
+notepadrs-plugin-sign pubkey registry.key
 ```
 
 *(Both key files are created with `0600` owner-only permissions; never commit `.key` files to git!)*
 
-### Step 2: Build & Sign Your Plugin
+### Step 2: Build & Sign Your Plugin(s)
 
 ```bash
-notepadrs-plugin-sign sign path/to/my-plugin author.key
-notepadrs-plugin-sign verify path/to/my-plugin
+notepadrs-plugin-sign sign path/to/dist/my-plugin author.key
+notepadrs-plugin-sign verify path/to/dist/my-plugin
 ```
 
-Note the printed `SHA-256` and `Public Key` (the author's public key). Upload `plugin.toml` and `plugin.wasm` to an HTTPS URL (for example, a GitHub Release).
+### Step 3: Build, Sign & Verify `registry.json` Automatically
 
-### Step 3: Author `registry.json`
-
-Create `registry.json` (set `issued_at_unix` to current Unix time and `expires_at_unix` up to 90 days ahead; increment `sequence` on every publish; optional `source_repo` must be an `https://` URL ≤ 1,024 bytes with no control/BiDi characters and is bound into the signed payload):
-
-```json
-{
-  "schema_version": 1,
-  "registry_id": "com.example.plugins",
-  "name": "Example NotepadRS Plugins",
-  "sequence": 1,
-  "issued_at_unix": 1766670000,
-  "expires_at_unix": 1771854000,
-  "entries": [
-    {
-      "id": "com.example.my-plugin",
-      "name": "My Plugin",
-      "version": "1.0.0",
-      "description": "Transforms text safely inside WASM.",
-      "author": "Example Author",
-      "manifest_url": "https://example.com/plugins/my-plugin/plugin.toml",
-      "wasm_url": "https://example.com/plugins/my-plugin/plugin.wasm",
-      "wasm_sha256": "<64-hex-sha256-of-plugin.wasm>",
-      "author_public_key": "<64-hex-author-ed25519-pubkey>",
-      "capabilities": [
-        "document:read_active",
-        "document:edit_active",
-        "ui:status_notice"
-      ],
-      "source_repo": "https://github.com/example/my-plugin"
-    }
-  ]
-}
-```
-
-### Step 4: Sign & Verify `registry.json`
+Use `notepadrs-plugin-sign build-registry` to scan a directory of verified signed plugin folders, populate every SHA-256 hash, author public key, and capability list automatically (failing closed if any plugin is unsigned or tampered!), and sign the catalog:
 
 ```bash
-notepadrs-plugin-sign sign-registry registry.json registry.key
+notepadrs-plugin-sign build-registry \
+  --registry-id com.example.plugins \
+  --name "Example NotepadRS Plugins" \
+  --sequence 1 \
+  --base-url "https://github.com/example/my-plugins/releases/download/v1.0.0" \
+  --flat-assets \
+  --source-repo "https://github.com/example/my-plugins" \
+  --plugins-dir path/to/dist \
+  --key registry.key \
+  --out registry.json
+
 notepadrs-plugin-sign verify-registry registry.json <registry-public-key-hex>
 ```
 
-Host the signed `registry.json` over HTTPS and publish the **Registry Public Key** on your README or website so users can subscribe and pin it in NotepadRS.
+- Pass `--flat-assets` when uploading flat GitHub Release assets (`<plugin>-plugin.toml` + `<plugin>-plugin.wasm`); omit it for nested static directories (`<plugin>/plugin.toml` + `<plugin>/plugin.wasm`).
+- You can also manually author a `registry.json` and sign it with `notepadrs-plugin-sign sign-registry registry.json registry.key`.
+- Host the signed `registry.json` over HTTPS and publish the **Registry Public Key** on your README or release notes so users can subscribe and pin it in NotepadRS.

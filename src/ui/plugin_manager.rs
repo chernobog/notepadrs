@@ -277,6 +277,18 @@ fn show_catalog_tab(
     ui.add_space(4.0);
 
     // Add registry form
+    const OFFICIAL_REGISTRY_NAME: &str = "NotepadRS Official Starter Plugins";
+    const OFFICIAL_REGISTRY_URL: &str =
+        "https://github.com/chernobog/notepadrs/releases/latest/download/registry.json";
+    let official_pubkey = option_env!("NOTEPADRS_OFFICIAL_REGISTRY_PUBKEY")
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let has_official = manager
+        .registry_store
+        .registries
+        .iter()
+        .any(|r| r.index_source == OFFICIAL_REGISTRY_URL);
+
     egui::CollapsingHeader::new("Add Signed Registry")
         .default_open(manager.registry_store.registries.is_empty())
         .show(ui, |ui| {
@@ -309,17 +321,47 @@ fn show_catalog_tab(
                     ui.end_row();
                 });
 
-            if ui.button("Add Registry").clicked() {
-                *action = Some(PluginManagerAction::AddRegistry(ConfiguredRegistry {
-                    name: ui_state.new_reg_name.clone(),
-                    index_source: ui_state.new_reg_url.clone(),
-                    pinned_public_key: ui_state.new_reg_pubkey.clone(),
-                    last_sequence: 0,
-                }));
-                ui_state.new_reg_name.clear();
-                ui_state.new_reg_url.clear();
-                ui_state.new_reg_pubkey.clear();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Add Registry").clicked() {
+                    *action = Some(PluginManagerAction::AddRegistry(ConfiguredRegistry {
+                        name: ui_state.new_reg_name.clone(),
+                        index_source: ui_state.new_reg_url.clone(),
+                        pinned_public_key: ui_state.new_reg_pubkey.clone(),
+                        last_sequence: 0,
+                    }));
+                    ui_state.new_reg_name.clear();
+                    ui_state.new_reg_url.clear();
+                    ui_state.new_reg_pubkey.clear();
+                }
+
+                if !has_official {
+                    if let Some(pk) = official_pubkey {
+                        if ui
+                            .button("+ Add Official Starter Registry")
+                            .on_hover_text(
+                                "Opt-in preset pinned to the official NotepadRS release registry public key (zero network requests until you click Refresh)",
+                            )
+                            .clicked()
+                        {
+                            *action = Some(PluginManagerAction::AddRegistry(ConfiguredRegistry {
+                                name: OFFICIAL_REGISTRY_NAME.to_owned(),
+                                index_source: OFFICIAL_REGISTRY_URL.to_owned(),
+                                pinned_public_key: pk.to_owned(),
+                                last_sequence: 0,
+                            }));
+                        }
+                    } else if ui
+                        .button("Fill Official Registry URL")
+                        .on_hover_text(
+                            "Pre-fills the official GitHub Releases registry URL; paste the pinned 64-hex public key from the release notes.",
+                        )
+                        .clicked()
+                    {
+                        ui_state.new_reg_name = OFFICIAL_REGISTRY_NAME.to_owned();
+                        ui_state.new_reg_url = OFFICIAL_REGISTRY_URL.to_owned();
+                    }
+                }
+            });
         });
 
     ui.add_space(4.0);

@@ -139,14 +139,25 @@ pub fn show_preferences_modal(
                         }
                     });
                     ui.end_row();
+
+                    ui.label("Symbols:");
+                    if ui
+                        .checkbox(&mut settings.show_whitespace, "Show Whitespace & EOL")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
                 });
 
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Reset Defaults").clicked() {
                     let ws = settings.workspace_root.clone();
+                    let recent = settings.recent_files.clone();
                     *settings = AppSettings {
                         workspace_root: ws,
+                        recent_files: recent,
                         ..AppSettings::default()
                     };
                     changed = true;

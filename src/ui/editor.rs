@@ -4,7 +4,8 @@ use egui::{
 };
 
 use crate::document::{
-    auto_indent_newline, find_matching_bracket_at_byte, indent_text, unindent_text, Document,
+    auto_indent_newline, find_matching_bracket_at_byte, indent_text, move_lines_down,
+    move_lines_up, toggle_line_comment, unindent_text, Document,
 };
 use crate::search::SearchMatch;
 use crate::syntax::SyntaxHighlighter;
@@ -30,6 +31,7 @@ pub fn show_editor(
     font_family: FontFamily,
     word_wrap: bool,
     show_line_numbers: bool,
+    show_whitespace: bool,
     font_size: f32,
     tab_width: usize,
     insert_spaces: bool,
@@ -45,12 +47,15 @@ pub fn show_editor(
     let mut interacted = false;
     let mut bookmark_toggled = false;
 
-    // Intercept Tab / Shift+Tab (block indent/unindent) and Enter (auto-indent) when this editor has focus.
+    // Intercept Tab/Shift+Tab, Enter auto-indent, Alt+Up/Down move lines, and Ctrl+/ toggle comment.
     let has_focus = ui.memory(|mem| mem.has_focus(edit_id));
     if has_focus {
         let mut do_indent = false;
         let mut do_unindent = false;
         let mut do_auto_enter = false;
+        let mut do_move_up = false;
+        let mut do_move_down = false;
+        let mut do_toggle_comment = false;
 
         ui.ctx().input_mut(|i| {
             if i.consume_key(Modifiers::SHIFT, Key::Tab) {
@@ -59,6 +64,12 @@ pub fn show_editor(
                 do_indent = true;
             } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                 do_auto_enter = true;
+            } else if i.consume_key(Modifiers::ALT, Key::ArrowUp) {
+                do_move_up = true;
+            } else if i.consume_key(Modifiers::ALT, Key::ArrowDown) {
+                do_move_down = true;
+            } else if i.consume_key(Modifiers::COMMAND, Key::Slash) {
+                do_toggle_comment = true;
             }
         });
 
@@ -96,6 +107,31 @@ pub fn show_editor(
             doc.apply_edit(updated, Some(new_caret));
             *pending_cursor_select = Some((new_caret, new_caret));
             text_changed = true;
+            interacted = true;
+        } else if do_move_up {
+            let (updated, new_range) = move_lines_up(&doc.content, active_range);
+            if updated != doc.content {
+                doc.apply_edit(updated, Some(new_range.1));
+                *pending_cursor_select = Some(new_range);
+                text_changed = true;
+            }
+            interacted = true;
+        } else if do_move_down {
+            let (updated, new_range) = move_lines_down(&doc.content, active_range);
+            if updated != doc.content {
+                doc.apply_edit(updated, Some(new_range.1));
+                *pending_cursor_select = Some(new_range);
+                text_changed = true;
+            }
+            interacted = true;
+        } else if do_toggle_comment {
+            let (updated, new_range) =
+                toggle_line_comment(&doc.content, active_range, &doc.language);
+            if updated != doc.content {
+                doc.apply_edit(updated, Some(new_range.1));
+                *pending_cursor_select = Some(new_range);
+                text_changed = true;
+            }
             interacted = true;
         }
     }
@@ -381,6 +417,85 @@ pub fn show_editor(
                         doc.toggle_bookmark(line);
                         bookmark_toggled = true;
                         interacted = true;
+                    }
+                }
+
+                // Paint subtle whitespace (space dots, tab arrows) and EOL markers on visible rows only.
+                if show_whitespace {
+                    let painter = ui.painter().with_clip_rect(viewport_clip);
+                    let clip_min_y = viewport_clip.top() - font_size * 2.0;
+                    let clip_max_y = viewport_clip.bottom() + font_size * 2.0;
+                    let ws_color = if dark_mode {
+                        Color32::from_rgba_unmultiplied(138, 152, 178, 110)
+                    } else {
+                        Color32::from_rgba_unmultiplied(110, 124, 148, 130)
+                    };
+                    let eol_bg = if dark_mode {
+                        Color32::from_rgba_unmultiplied(80, 92, 114, 70)
+                    } else {
+                        Color32::from_rgba_unmultiplied(165, 178, 198, 95)
+                    };
+                    let eol_text = if dark_mode {
+                        Color32::from_rgba_unmultiplied(168, 180, 202, 150)
+                    } else {
+                        Color32::from_rgba_unmultiplied(78, 88, 108, 175)
+                    };
+                    let ws_font = FontId::monospace((font_size * 0.85).max(9.0));
+                    let eol_font = FontId::monospace((font_size * 0.65).max(8.0));
+                    let eol_label = doc.line_ending.short_label();
+                    let dot_radius = (font_size * 0.08).clamp(1.1, 2.0);
+
+                    for placed_row in &output.galley.rows {
+                        let row_y = output.galley_pos.y + placed_row.pos.y;
+                        if row_y > clip_max_y {
+                            break;
+                        }
+                        let row_rect = placed_row.rect();
+                        let row_h = row_rect.height().max(font_size);
+                        if row_y + row_h < clip_min_y {
+                            continue;
+                        }
+
+                        let row_origin_x = output.galley_pos.x + placed_row.pos.x;
+                        let center_y = row_y + row_h * 0.5;
+
+                        for glyph in &placed_row.glyphs {
+                            if glyph.chr == ' ' {
+                                let cx = row_origin_x + glyph.pos.x + glyph.advance_width * 0.5;
+                                painter.circle_filled(
+                                    Pos2::new(cx, center_y),
+                                    dot_radius,
+                                    ws_color,
+                                );
+                            } else if glyph.chr == '\t' {
+                                let tx = row_origin_x + glyph.pos.x + 2.0;
+                                painter.text(
+                                    Pos2::new(tx, center_y),
+                                    Align2::LEFT_CENTER,
+                                    "→",
+                                    ws_font.clone(),
+                                    ws_color,
+                                );
+                            }
+                        }
+
+                        if placed_row.ends_with_newline {
+                            let badge_x = output.galley_pos.x + row_rect.max.x + 4.0;
+                            let badge_w = (eol_label.len() as f32) * (font_size * 0.44) + 6.0;
+                            let badge_h = (font_size * 0.85).max(11.0);
+                            let badge_rect = Rect::from_min_size(
+                                Pos2::new(badge_x, center_y - badge_h * 0.5),
+                                Vec2::new(badge_w, badge_h),
+                            );
+                            painter.rect_filled(badge_rect, 2.0, eol_bg);
+                            painter.text(
+                                badge_rect.center(),
+                                Align2::CENTER_CENTER,
+                                eol_label,
+                                eol_font.clone(),
+                                eol_text,
+                            );
+                        }
                     }
                 }
             });

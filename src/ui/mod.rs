@@ -1,7 +1,9 @@
 pub mod command_palette;
 pub mod diagnostics;
+pub mod diff_view;
 pub mod editor;
 pub mod find_bar;
+pub mod large_file_view;
 pub mod markdown_preview;
 pub mod menu_bar;
 pub mod plugin_manager;
@@ -12,16 +14,17 @@ pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
 
 use crate::document::{
-    char_to_byte_index, line_to_char_index, DiskFingerprint, Document, LineEnding, TextEncoding,
+    char_to_byte_index, line_comment_prefix, line_to_char_index, move_lines_down, move_lines_up,
+    toggle_line_comment, DiskFingerprint, Document, LineEnding, TextEncoding,
 };
 use crate::ipc::SingleInstanceServer;
 use crate::plugins::manager::PluginManager;
@@ -33,16 +36,20 @@ use crate::plugins::runtime::{
     execute_wasm_command, DocumentMetadata, OutputTarget, PluginInput, PluginOutput,
 };
 use crate::search::{
-    find_all, next_match_index, replace_all, replace_in_files, replace_match, search_in_files,
-    search_open_tabs, FileSearchHit, FindInFilesOptions, SearchTarget,
+    find_all, next_match_index, replace_all, replace_in_files, replace_in_files_with_progress,
+    replace_match, search_in_files, search_in_files_with_progress, search_open_tabs,
+    BulkReplaceReport, FileSearchHit, FindInFilesOptions, MultiSearchReport, SearchProgress,
+    SearchTarget,
 };
 use crate::session::{AppSettings, SessionStore};
 use crate::syntax::SyntaxHighlighter;
 
 use command_palette::{show_command_palette, CommandPaletteState};
 use diagnostics::{show_diagnostics_panel, DiagnosticsAction, DiagnosticsPanelState};
+use diff_view::{show_diff_view, DiffViewState};
 use editor::{editor_widget_id, show_editor};
 use find_bar::{show_find_bar, FindAction, FindPanelState};
+use large_file_view::{should_use_large_file_view, show_large_file_view};
 use markdown_preview::{
     show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
 };
@@ -65,8 +72,23 @@ const DEFAULT_FONT_SIZE: f32 = 14.0;
 const SESSION_DEBOUNCE: Duration = Duration::from_millis(1200);
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const DISK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_CLOSED_TABS: usize = 20;
+const MAX_CLOSED_TABS_BYTES: usize = 8 * 1024 * 1024;
 
-/// Results delivered from non-blocking worker threads (WASM plugin runs & registry fetches).
+#[derive(Debug, Clone)]
+struct ClosedTabSnapshot {
+    title: String,
+    path: Option<PathBuf>,
+    content: String,
+    is_dirty: bool,
+    line_ending: LineEnding,
+    encoding: TextEncoding,
+    language: String,
+    cursor_char_index: usize,
+    bookmarks: BTreeSet<usize>,
+}
+
+/// Results delivered from non-blocking worker threads (WASM plugins, registry fetches, file search/replace).
 enum BgTaskResult {
     PluginFinished {
         doc_id: u64,
@@ -77,6 +99,9 @@ enum BgTaskResult {
     },
     RegistriesRefreshed(Vec<(String, Result<SignedRegistryIndex, String>)>),
     RegistryPluginDownloaded(Result<VerifiedRegistryBundle, String>),
+    MultiSearchFinished(MultiSearchReport),
+    ReplacePreviewFinished(BulkReplaceReport),
+    ReplaceFilesFinished(BulkReplaceReport),
 }
 
 /// Which editor pane currently owns focus when Split View is active.
@@ -102,6 +127,7 @@ pub struct NotepadRsApp {
     pub quick_switcher: QuickSwitcherState,
     pub command_palette: CommandPaletteState,
     pub diagnostics: DiagnosticsPanelState,
+    pub diff_view: DiffViewState,
     pub tab_drag: TabDragState,
     pub plugin_manager: PluginManager,
     pub plugin_manager_ui: PluginManagerUiState,
@@ -109,6 +135,10 @@ pub struct NotepadRsApp {
     bg_tx: mpsc::Sender<BgTaskResult>,
     bg_rx: mpsc::Receiver<BgTaskResult>,
     ipc_server: Option<SingleInstanceServer>,
+    closed_tabs: VecDeque<ClosedTabSnapshot>,
+    closed_tabs_bytes: usize,
+    active_search_progress: Option<Arc<SearchProgress>>,
+    active_search_label: Option<String>,
     plugin_running: bool,
     last_disk_check: Instant,
     session_dirty: bool,
@@ -192,12 +222,17 @@ impl NotepadRsApp {
             quick_switcher: QuickSwitcherState::default(),
             command_palette: CommandPaletteState::default(),
             diagnostics: DiagnosticsPanelState::default(),
+            diff_view: DiffViewState::default(),
             tab_drag: TabDragState::default(),
             plugin_manager,
             plugin_manager_ui: PluginManagerUiState::default(),
             bg_tx,
             bg_rx,
             ipc_server: None,
+            closed_tabs: VecDeque::new(),
+            closed_tabs_bytes: 0,
+            active_search_progress: None,
+            active_search_label: None,
             plugin_running: false,
             last_disk_check: Instant::now(),
             session_dirty: false,
@@ -512,6 +547,38 @@ impl NotepadRsApp {
                         }
                     }
                 }
+                BgTaskResult::MultiSearchFinished(report) => {
+                    self.active_search_progress = None;
+                    self.active_search_label = None;
+                    if report.cancelled {
+                        self.set_notice(format!(
+                            "Search cancelled ({} file(s) scanned, {} hit(s))",
+                            report.files_searched,
+                            report.hits.len()
+                        ));
+                    }
+                    self.search_results.report = Some(report);
+                }
+                BgTaskResult::ReplacePreviewFinished(preview) => {
+                    self.active_search_progress = None;
+                    self.active_search_label = None;
+                    if let Some(ref err) = preview.error {
+                        self.set_notice(format!("Replace preview error: {err}"));
+                    } else if preview.cancelled {
+                        self.set_notice("Replace preview cancelled");
+                    } else {
+                        self.set_notice(format!(
+                            "Preview: {} occurrence(s) in {} file(s) — click Confirm to apply",
+                            preview.total_replacements, preview.files_modified
+                        ));
+                    }
+                    self.search_results.replace_preview = Some(preview);
+                }
+                BgTaskResult::ReplaceFilesFinished(report) => {
+                    self.active_search_progress = None;
+                    self.active_search_label = None;
+                    self.apply_replace_files_report(report);
+                }
             }
         }
     }
@@ -681,6 +748,7 @@ impl NotepadRsApp {
         }) {
             self.active_tab = existing_idx;
             self.active_pane = EditorPane::Left;
+            self.settings.record_recent_file(path);
             self.refresh_search();
             self.save_session_now();
             return;
@@ -707,6 +775,7 @@ impl NotepadRsApp {
                     self.documents.push(doc);
                     self.active_tab = self.documents.len() - 1;
                 }
+                self.settings.record_recent_file(path);
                 self.active_pane = EditorPane::Left;
                 self.refresh_search();
                 self.save_session_now();
@@ -759,6 +828,7 @@ impl NotepadRsApp {
                     {
                         self.documents[idx].language = detected_lang;
                     }
+                    self.settings.record_recent_file(path);
                     let title = self.documents[idx].title.clone();
                     self.set_notice(format!("Saved as {title}"));
                     self.sidebar.refresh();
@@ -866,11 +936,111 @@ impl NotepadRsApp {
         }
     }
 
+    pub fn has_closed_tabs(&self) -> bool {
+        !self.closed_tabs.is_empty()
+    }
+
+    fn push_closed_tab(&mut self, doc: Document) {
+        // Ignore untouched empty untitled scratchpads.
+        if doc.path.is_none() && doc.content.is_empty() && !doc.is_dirty {
+            return;
+        }
+        // Only retain in-memory content if it fits within our memory cap; for huge disk-backed files,
+        // store empty content and re-read from disk on reopen.
+        let keep_content = doc.path.is_none() || doc.is_dirty;
+        let content = if keep_content && doc.content.len() <= MAX_CLOSED_TABS_BYTES {
+            doc.content
+        } else {
+            String::new()
+        };
+        let bytes = content.len();
+        self.closed_tabs_bytes = self.closed_tabs_bytes.saturating_add(bytes);
+        self.closed_tabs.push_back(ClosedTabSnapshot {
+            title: doc.title,
+            path: doc.path,
+            content,
+            is_dirty: doc.is_dirty,
+            line_ending: doc.line_ending,
+            encoding: doc.encoding,
+            language: doc.language,
+            cursor_char_index: doc.cursor_char_index,
+            bookmarks: doc.bookmarks,
+        });
+        while self.closed_tabs.len() > MAX_CLOSED_TABS
+            || (self.closed_tabs_bytes > MAX_CLOSED_TABS_BYTES && self.closed_tabs.len() > 1)
+        {
+            if let Some(evicted) = self.closed_tabs.pop_front() {
+                self.closed_tabs_bytes =
+                    self.closed_tabs_bytes.saturating_sub(evicted.content.len());
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Reopens the most recently closed tab (`Ctrl+Shift+T`), restoring scratchpads and disk tabs.
+    pub fn reopen_closed_tab(&mut self) -> bool {
+        let Some(snap) = self.closed_tabs.pop_back() else {
+            self.set_notice("No recently closed tabs to reopen");
+            return false;
+        };
+        self.closed_tabs_bytes = self.closed_tabs_bytes.saturating_sub(snap.content.len());
+
+        // If clean disk-backed tab, prefer reloading fresh from disk (or focusing if already open).
+        if let Some(ref path) = snap.path {
+            if !snap.is_dirty && snap.content.is_empty() && path.exists() {
+                self.open_path(path.clone());
+                let active = self.active_tab;
+                self.documents[active].bookmarks = snap.bookmarks;
+                self.documents[active].cursor_char_index = snap
+                    .cursor_char_index
+                    .min(self.documents[active].char_count());
+                self.set_notice(format!("Reopened {}", self.documents[active].title));
+                return true;
+            }
+        }
+
+        let disk_fingerprint = snap.path.as_deref().and_then(DiskFingerprint::read);
+        let doc = Document::from_restored(
+            self.next_tab_id,
+            snap.title.clone(),
+            snap.path,
+            snap.content,
+            snap.is_dirty,
+            snap.line_ending,
+            snap.encoding,
+            snap.language,
+            snap.cursor_char_index,
+            disk_fingerprint,
+            snap.bookmarks,
+        );
+        self.next_tab_id += 1;
+
+        // Replace untouched empty "new 1" scratchpad if it's the only tab.
+        if self.documents.len() == 1
+            && self.documents[0].path.is_none()
+            && self.documents[0].content.is_empty()
+            && !self.documents[0].is_dirty
+        {
+            self.documents[0] = doc;
+            self.active_tab = 0;
+        } else {
+            self.documents.push(doc);
+            self.active_tab = self.documents.len() - 1;
+        }
+        self.active_pane = EditorPane::Left;
+        self.set_notice(format!("Reopened {}", snap.title));
+        self.refresh_search();
+        self.save_session_now();
+        true
+    }
+
     fn force_close_tab(&mut self, idx: usize) {
         if idx >= self.documents.len() {
             return;
         }
-        self.documents.remove(idx);
+        let removed = self.documents.remove(idx);
+        self.push_closed_tab(removed);
         if self.documents.is_empty() {
             let fresh = Document::new_untitled(self.next_tab_id, self.next_untitled_number);
             self.next_tab_id += 1;
@@ -888,6 +1058,7 @@ impl NotepadRsApp {
                 self.split_tab = Some(remap_index_after_remove(st, idx, self.documents.len()));
             }
         }
+        self.diff_view.invalidate();
         self.refresh_search();
         self.save_session_now();
     }
@@ -896,19 +1067,32 @@ impl NotepadRsApp {
         if keep_idx >= self.documents.len() {
             return;
         }
-        let kept = self.documents[keep_idx].clone();
-        self.documents.clear();
-        self.documents.push(kept);
+        let old_docs = std::mem::take(&mut self.documents);
+        let mut kept = None;
+        for (i, doc) in old_docs.into_iter().enumerate() {
+            if i == keep_idx {
+                kept = Some(doc);
+            } else {
+                self.push_closed_tab(doc);
+            }
+        }
+        if let Some(doc) = kept {
+            self.documents.push(doc);
+        }
         self.active_tab = 0;
         if self.settings.split_view {
             self.split_tab = Some(0);
         }
+        self.diff_view.invalidate();
         self.refresh_search();
         self.save_session_now();
     }
 
     fn close_all_tabs(&mut self) {
-        self.documents.clear();
+        let old_docs = std::mem::take(&mut self.documents);
+        for doc in old_docs {
+            self.push_closed_tab(doc);
+        }
         let fresh = Document::new_untitled(self.next_tab_id, self.next_untitled_number);
         self.next_tab_id += 1;
         self.next_untitled_number += 1;
@@ -917,6 +1101,7 @@ impl NotepadRsApp {
         if self.settings.split_view {
             self.split_tab = Some(0);
         }
+        self.diff_view.invalidate();
         self.refresh_search();
         self.save_session_now();
     }
@@ -1013,6 +1198,31 @@ impl NotepadRsApp {
         }
     }
 
+    /// Runs Open Tabs search synchronously (in-memory) or Directory search on a cancellable background thread.
+    pub fn run_multi_search_async(&mut self, ctx: &egui::Context) {
+        if self.search_results.scope == MultiSearchScope::OpenTabs {
+            self.run_multi_search();
+            return;
+        }
+        if self.active_search_progress.is_some() {
+            self.set_notice("A directory search/replace task is already running...");
+            return;
+        }
+        self.search_results.replace_preview = None;
+        let opts = self.build_find_in_files_options();
+        let progress = Arc::new(SearchProgress::default());
+        self.active_search_progress = Some(Arc::clone(&progress));
+        self.active_search_label = Some("Searching files".to_owned());
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = search_in_files_with_progress(&opts, &progress);
+            let _ = tx.send(BgTaskResult::MultiSearchFinished(report));
+            repaint_ctx.request_repaint();
+        });
+    }
+
     pub fn preview_replace_in_files(&mut self) {
         let opts = self.build_find_in_files_options();
         let preview = replace_in_files(&opts, true);
@@ -1027,9 +1237,59 @@ impl NotepadRsApp {
         self.search_results.replace_preview = Some(preview);
     }
 
+    pub fn preview_replace_in_files_async(&mut self, ctx: &egui::Context) {
+        if self.active_search_progress.is_some() {
+            self.set_notice("A directory search/replace task is already running...");
+            return;
+        }
+        let opts = self.build_find_in_files_options();
+        let progress = Arc::new(SearchProgress::default());
+        self.active_search_progress = Some(Arc::clone(&progress));
+        self.active_search_label = Some("Previewing replacements".to_owned());
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let preview = replace_in_files_with_progress(&opts, true, &progress);
+            let _ = tx.send(BgTaskResult::ReplacePreviewFinished(preview));
+            repaint_ctx.request_repaint();
+        });
+    }
+
     pub fn confirm_replace_in_files(&mut self) {
         let opts = self.build_find_in_files_options();
         let report = replace_in_files(&opts, false);
+        self.apply_replace_files_report(report);
+    }
+
+    pub fn confirm_replace_in_files_async(&mut self, ctx: &egui::Context) {
+        if self.active_search_progress.is_some() {
+            self.set_notice("A directory search/replace task is already running...");
+            return;
+        }
+        self.search_results.replace_preview = None;
+        let opts = self.build_find_in_files_options();
+        let progress = Arc::new(SearchProgress::default());
+        self.active_search_progress = Some(Arc::clone(&progress));
+        self.active_search_label = Some("Replacing in files".to_owned());
+
+        let tx = self.bg_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = replace_in_files_with_progress(&opts, false, &progress);
+            let _ = tx.send(BgTaskResult::ReplaceFilesFinished(report));
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub fn cancel_active_search(&mut self) {
+        if let Some(ref progress) = self.active_search_progress {
+            progress.cancel();
+            self.set_notice("Cancelling background search/replace...");
+        }
+    }
+
+    fn apply_replace_files_report(&mut self, report: BulkReplaceReport) {
         self.search_results.replace_preview = None;
 
         if let Some(ref err) = report.error {
@@ -1055,16 +1315,16 @@ impl NotepadRsApp {
             }
         }
 
-        self.run_multi_search();
         self.refresh_search();
+        let cancel_note = if report.cancelled { " (cancelled)" } else { "" };
         if report.write_errors.is_empty() {
             self.set_notice(format!(
-                "Replaced {} occurrence(s) in {} file(s) on disk",
+                "Replaced {} occurrence(s) in {} file(s) on disk{cancel_note}",
                 report.total_replacements, report.files_modified
             ));
         } else {
             self.set_notice(format!(
-                "Replaced {} occurrence(s) in {} file(s); {} write error(s)",
+                "Replaced {} occurrence(s) in {} file(s); {} write error(s){cancel_note}",
                 report.total_replacements,
                 report.files_modified,
                 report.write_errors.len()
@@ -1334,6 +1594,57 @@ impl NotepadRsApp {
         }
     }
 
+    fn move_lines_up_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        let range = self.documents[focused].selection_char_range.unwrap_or((
+            self.documents[focused].cursor_char_index,
+            self.documents[focused].cursor_char_index,
+        ));
+        let (updated, new_range) = move_lines_up(&self.documents[focused].content, range);
+        if updated != self.documents[focused].content {
+            self.documents[focused].apply_edit(updated, Some(new_range.1));
+            self.set_pending_cursor_for_focused_pane(new_range);
+            self.mark_session_dirty();
+            self.refresh_search();
+        }
+    }
+
+    fn move_lines_down_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        let range = self.documents[focused].selection_char_range.unwrap_or((
+            self.documents[focused].cursor_char_index,
+            self.documents[focused].cursor_char_index,
+        ));
+        let (updated, new_range) = move_lines_down(&self.documents[focused].content, range);
+        if updated != self.documents[focused].content {
+            self.documents[focused].apply_edit(updated, Some(new_range.1));
+            self.set_pending_cursor_for_focused_pane(new_range);
+            self.mark_session_dirty();
+            self.refresh_search();
+        }
+    }
+
+    fn toggle_line_comment_active(&mut self) {
+        let focused = self.focused_doc_idx();
+        let lang = self.documents[focused].language.clone();
+        if line_comment_prefix(&lang).is_none() {
+            self.set_notice(format!("No single-line comment syntax for {lang}"));
+            return;
+        }
+        let range = self.documents[focused].selection_char_range.unwrap_or((
+            self.documents[focused].cursor_char_index,
+            self.documents[focused].cursor_char_index,
+        ));
+        let (updated, new_range) =
+            toggle_line_comment(&self.documents[focused].content, range, &lang);
+        if updated != self.documents[focused].content {
+            self.documents[focused].apply_edit(updated, Some(new_range.1));
+            self.set_pending_cursor_for_focused_pane(new_range);
+            self.mark_session_dirty();
+            self.refresh_search();
+        }
+    }
+
     fn duplicate_current_line(&mut self) {
         let focused = self.focused_doc_idx();
         let mut updated = self.documents[focused].content.clone();
@@ -1416,6 +1727,9 @@ impl NotepadRsApp {
             }
             if i.consume_key(cmd, Key::O) {
                 actions.push(MenuAction::OpenFiles);
+            }
+            if i.consume_key(cmd_shift, Key::T) {
+                actions.push(MenuAction::ReopenClosedTab);
             }
             if i.consume_key(cmd_shift, Key::S) {
                 actions.push(MenuAction::SaveAs);
@@ -1531,6 +1845,8 @@ impl NotepadRsApp {
                 self.search_results.open = false;
             } else if self.diagnostics.open {
                 self.diagnostics.open = false;
+            } else if self.diff_view.open {
+                self.diff_view.close();
             }
         }
     }
@@ -1557,6 +1873,23 @@ impl NotepadRsApp {
             MenuAction::NewTab => self.new_tab(),
             MenuAction::OpenFiles => self.open_files_dialog(),
             MenuAction::OpenFolder => self.open_folder_dialog(),
+            MenuAction::ReopenClosedTab => {
+                self.reopen_closed_tab();
+            }
+            MenuAction::OpenRecentFile(path) => {
+                if path.exists() {
+                    self.open_path(path);
+                } else {
+                    self.settings.recent_files.retain(|p| p != &path);
+                    self.mark_session_dirty();
+                    self.set_notice(format!("File no longer exists: {}", path.display()));
+                }
+            }
+            MenuAction::ClearRecentFiles => {
+                self.settings.recent_files.clear();
+                self.mark_session_dirty();
+                self.set_notice("Cleared recent files");
+            }
             MenuAction::Save => {
                 let idx = self.focused_doc_idx();
                 self.save_tab(idx);
@@ -1578,6 +1911,9 @@ impl NotepadRsApp {
             }
             MenuAction::Undo => self.undo_active(),
             MenuAction::Redo => self.redo_active(),
+            MenuAction::MoveLinesUp => self.move_lines_up_active(),
+            MenuAction::MoveLinesDown => self.move_lines_down_active(),
+            MenuAction::ToggleLineComment => self.toggle_line_comment_active(),
             MenuAction::TrimTrailingWhitespace => self.trim_trailing_whitespace(),
             MenuAction::DuplicateCurrentLine => self.duplicate_current_line(),
             MenuAction::OpenPreferences => {
@@ -1589,6 +1925,24 @@ impl NotepadRsApp {
             MenuAction::FindPrev => self.find_step(false),
             MenuAction::FindInOpenTabs => self.open_multi_search_panel(MultiSearchScope::OpenTabs),
             MenuAction::FindInFiles => self.open_multi_search_panel(MultiSearchScope::Directory),
+            MenuAction::CompareWithSaved => {
+                let idx = self.focused_doc_idx();
+                self.diff_view.open_compare_with_saved(idx);
+            }
+            MenuAction::CompareTabs => {
+                let left = self.active_tab;
+                let right = self
+                    .split_tab
+                    .filter(|&i| i < self.documents.len() && i != left)
+                    .unwrap_or_else(|| {
+                        if self.documents.len() > 1 {
+                            (left + 1) % self.documents.len()
+                        } else {
+                            left
+                        }
+                    });
+                self.diff_view.open_compare_tabs(left, right);
+            }
             MenuAction::ToggleBookmark => self.toggle_bookmark_active(),
             MenuAction::NextBookmark => self.jump_bookmark(true),
             MenuAction::PrevBookmark => self.jump_bookmark(false),
@@ -1614,6 +1968,10 @@ impl NotepadRsApp {
             }
             MenuAction::ToggleLineNumbers => {
                 self.settings.show_line_numbers = !self.settings.show_line_numbers;
+                self.mark_session_dirty();
+            }
+            MenuAction::ToggleShowWhitespace => {
+                self.settings.show_whitespace = !self.settings.show_whitespace;
                 self.mark_session_dirty();
             }
             MenuAction::ToggleDarkMode => {
@@ -1957,6 +2315,12 @@ impl eframe::App for NotepadRsApp {
         if self.search_results.open {
             let ws_root = self.settings.workspace_root.clone();
             let dark_mode = self.settings.dark_mode;
+            let active_progress = self.active_search_progress.as_ref().map(|p| {
+                (
+                    self.active_search_label.as_deref().unwrap_or("Working"),
+                    p.as_ref(),
+                )
+            });
             let search_action = egui::Panel::bottom("notepadrs_search_results")
                 .resizable(true)
                 .default_size(210.0)
@@ -1965,6 +2329,7 @@ impl eframe::App for NotepadRsApp {
                     show_search_results_panel(
                         &mut self.search_results,
                         ws_root.as_ref(),
+                        active_progress,
                         dark_mode,
                         ui,
                     )
@@ -1972,10 +2337,15 @@ impl eframe::App for NotepadRsApp {
                 .inner;
             if let Some(action) = search_action {
                 match action {
-                    SearchResultsAction::RunSearch => self.run_multi_search(),
+                    SearchResultsAction::RunSearch => self.run_multi_search_async(&ctx),
                     SearchResultsAction::ReplaceInOpenTabs => self.replace_in_open_tabs(),
-                    SearchResultsAction::PreviewReplaceInFiles => self.preview_replace_in_files(),
-                    SearchResultsAction::ConfirmReplaceInFiles => self.confirm_replace_in_files(),
+                    SearchResultsAction::PreviewReplaceInFiles => {
+                        self.preview_replace_in_files_async(&ctx)
+                    }
+                    SearchResultsAction::ConfirmReplaceInFiles => {
+                        self.confirm_replace_in_files_async(&ctx)
+                    }
+                    SearchResultsAction::CancelTask => self.cancel_active_search(),
                     SearchResultsAction::PickDirectory => {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.search_results.directory_input = dir.display().to_string();
@@ -2085,12 +2455,13 @@ impl eframe::App for NotepadRsApp {
             }
         }
 
-        // 8. Right Split View Editor Pane (optional)
+        // 8. Right Split View Editor Pane (optional; hidden while Compare / Diff View is active)
         let dark_mode = self.settings.dark_mode;
         let syntax_theme = self.settings.syntax_theme.clone();
         let font_family = self.settings.font_family.to_egui();
         let word_wrap = self.settings.word_wrap;
         let show_line_numbers = self.settings.show_line_numbers;
+        let show_whitespace = self.settings.show_whitespace;
         let font_size = self.settings.font_size;
         let tab_width = self.settings.tab_width;
         let insert_spaces = self.settings.insert_spaces;
@@ -2100,7 +2471,7 @@ impl eframe::App for NotepadRsApp {
             None
         };
 
-        if self.settings.split_view {
+        if self.settings.split_view && !self.diff_view.open {
             let right_idx = self
                 .split_tab
                 .filter(|&i| i < self.documents.len())
@@ -2180,23 +2551,39 @@ impl eframe::App for NotepadRsApp {
                         &[]
                     };
                     let doc = &mut self.documents[right_idx];
-                    show_editor(
-                        "right",
-                        doc,
-                        &mut self.highlighter,
-                        dark_mode,
-                        &syntax_theme,
-                        font_family.clone(),
-                        word_wrap,
-                        show_line_numbers,
-                        font_size,
-                        tab_width,
-                        insert_spaces,
-                        right_matches,
-                        right_active_match,
-                        &mut self.pending_right_cursor,
-                        ui,
-                    )
+                    if should_use_large_file_view(doc) {
+                        show_large_file_view(
+                            "right",
+                            doc,
+                            dark_mode,
+                            font_family.clone(),
+                            show_line_numbers,
+                            font_size,
+                            right_matches,
+                            right_active_match,
+                            &mut self.pending_right_cursor,
+                            ui,
+                        )
+                    } else {
+                        show_editor(
+                            "right",
+                            doc,
+                            &mut self.highlighter,
+                            dark_mode,
+                            &syntax_theme,
+                            font_family.clone(),
+                            word_wrap,
+                            show_line_numbers,
+                            show_whitespace,
+                            font_size,
+                            tab_width,
+                            insert_spaces,
+                            right_matches,
+                            right_active_match,
+                            &mut self.pending_right_cursor,
+                            ui,
+                        )
+                    }
                 })
                 .inner;
 
@@ -2226,7 +2613,7 @@ impl eframe::App for NotepadRsApp {
             }
         }
 
-        // 9. Central (Primary / Left) Code Editor + Line Number Gutter
+        // 9. Central Area: Diff / Compare View OR Primary (Left) Code Editor
         let left_focused = !self.settings.split_view || self.active_pane == EditorPane::Left;
         let left_active_match = if left_focused && self.find_state.open {
             self.find_state.active_match
@@ -2237,43 +2624,72 @@ impl eframe::App for NotepadRsApp {
         let editor_res = egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0))
             .show(ui, |ui| {
+                if self.diff_view.open {
+                    show_diff_view(
+                        ui,
+                        &mut self.diff_view,
+                        &self.documents,
+                        dark_mode,
+                        font_size,
+                        font_family,
+                    );
+                    return None;
+                }
                 let left_matches: &[_] = if self.find_state.open && left_focused {
                     &self.find_state.result.matches
                 } else {
                     &[]
                 };
                 let doc = &mut self.documents[self.active_tab];
-                show_editor(
-                    "left",
-                    doc,
-                    &mut self.highlighter,
-                    dark_mode,
-                    &syntax_theme,
-                    font_family,
-                    word_wrap,
-                    show_line_numbers,
-                    font_size,
-                    tab_width,
-                    insert_spaces,
-                    left_matches,
-                    left_active_match,
-                    &mut self.pending_left_cursor,
-                    ui,
-                )
+                if should_use_large_file_view(doc) {
+                    Some(show_large_file_view(
+                        "left",
+                        doc,
+                        dark_mode,
+                        font_family,
+                        show_line_numbers,
+                        font_size,
+                        left_matches,
+                        left_active_match,
+                        &mut self.pending_left_cursor,
+                        ui,
+                    ))
+                } else {
+                    Some(show_editor(
+                        "left",
+                        doc,
+                        &mut self.highlighter,
+                        dark_mode,
+                        &syntax_theme,
+                        font_family,
+                        word_wrap,
+                        show_line_numbers,
+                        show_whitespace,
+                        font_size,
+                        tab_width,
+                        insert_spaces,
+                        left_matches,
+                        left_active_match,
+                        &mut self.pending_left_cursor,
+                        ui,
+                    ))
+                }
             })
             .inner;
 
-        if editor_res.interacted {
-            self.active_pane = EditorPane::Left;
-        }
-        if editor_res.bookmark_toggled {
-            self.mark_session_dirty();
-        }
-        if editor_res.text_changed {
-            self.documents[self.active_tab].is_dirty = true;
-            self.mark_session_dirty();
-            if self.find_state.open {
-                self.refresh_search();
+        if let Some(editor_res) = editor_res {
+            if editor_res.interacted {
+                self.active_pane = EditorPane::Left;
+            }
+            if editor_res.bookmark_toggled {
+                self.mark_session_dirty();
+            }
+            if editor_res.text_changed {
+                self.documents[self.active_tab].is_dirty = true;
+                self.mark_session_dirty();
+                if self.find_state.open {
+                    self.refresh_search();
+                }
             }
         }
 
@@ -2379,7 +2795,10 @@ impl eframe::App for NotepadRsApp {
 
         // Request gentle wake-ups for pending autosaves, running background workers, or disk checks.
         // Single-instance IPC uses an event-driven `ctx.request_repaint()` hook (zero idle polling).
-        if self.plugin_running || self.plugin_manager_ui.busy_status.is_some() {
+        if self.plugin_running
+            || self.plugin_manager_ui.busy_status.is_some()
+            || self.active_search_progress.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.session_dirty {
             ctx.request_repaint_after(SESSION_DEBOUNCE);
@@ -2577,5 +2996,39 @@ mod tests {
         let escaped = ws.join("../escaped.md");
         app.create_note_in_folder(escaped);
         assert!(!dir.path().join("escaped.md").exists());
+    }
+
+    #[test]
+    fn reopen_closed_tab_restores_scratchpads_and_disk_tabs() {
+        let dir = tempdir().unwrap();
+        let store = SessionStore::with_root(dir.path().join("session"));
+        let disk_file = dir.path().join("alpha.rs");
+        fs::write(&disk_file, "fn alpha() {}\n").unwrap();
+
+        let mut app = NotepadRsApp::new(vec![], store);
+        app.open_path(disk_file.clone());
+        assert_eq!(app.settings.recent_files, vec![disk_file.clone()]);
+
+        app.new_tab();
+        app.active_doc_mut().content = "scratchpad note".to_owned();
+        app.active_doc_mut().is_dirty = true;
+
+        // Close scratchpad, then close disk tab
+        app.force_close_tab(1);
+        app.force_close_tab(0);
+        assert!(app.has_closed_tabs());
+        assert_eq!(app.documents.len(), 1);
+        assert!(app.active_doc().content.is_empty());
+
+        // Reopen most recently closed (disk tab)
+        assert!(app.reopen_closed_tab());
+        assert_eq!(app.active_doc().path.as_deref(), Some(disk_file.as_path()));
+        assert_eq!(app.active_doc().content, "fn alpha() {}\n");
+
+        // Reopen scratchpad
+        assert!(app.reopen_closed_tab());
+        assert!(app.active_doc().path.is_none());
+        assert_eq!(app.active_doc().content, "scratchpad note");
+        assert!(!app.has_closed_tabs());
     }
 }

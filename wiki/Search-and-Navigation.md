@@ -44,12 +44,22 @@ Press `Ctrl+Shift+F` (`Cmd+Shift+F`) or use **Search -> Find in All Open Tabs...
 
 - **Scope toggle**:
   - **Open Tabs**: Searches across every currently open tab, including unsaved scratchpads and dirty edits (capped at 5,000 hits).
-  - **In Files**: Recursively searches a chosen folder on disk (defaults to your workspace folder or active file's parent directory).
+  - **In Files**: Recursively searches a chosen folder on disk on a **non-blocking background thread** with live file/hit counters and a **Cancel** button (defaults to your workspace folder or active file's parent directory).
 - **Wildcard File Filter**: Filter directory searches with comma-, semicolon-, or whitespace-separated patterns like `*.rs, *.md, *.toml`.
 - **Smart Safety Guards**: Automatically skips binary files, common VCS/build directories (`.git`, `target`, `node_modules`, `.hg`, `.svn`, `__pycache__`, `.venv`), symlinks, and files larger than 2 MB.
 - **Clickable Previews**: Results are grouped by file with line numbers and highlighted match snippets—clicking any hit opens (or focuses) the file and selects the exact match.
 - **Bulk Replace in Open Tabs**: Enter replacement text in the **Replace:** bar and click **Replace in Open Tabs** to update every open tab cleanly (each modified tab pushes an Undo entry so `Ctrl+Z` reverts it).
-- **Two-Step Replace in Files**: In **In Files** mode, click **Preview Replace in Files** first to run a dry-run scan showing exact replacement and file counts, then click **Confirm Replace** (or **Cancel**). Replacements write atomically while preserving each file's original text encoding (`UTF-8`, `UTF-8-BOM`, `UTF-16 LE/BE`, `Windows-1252`), line endings (`LF`/`CRLF`/`CR`), and Unix permissions, and automatically reload clean open tabs (or flag dirty tabs with the external-change banner).
+- **Two-Step Non-Blocking Replace in Files**: In **In Files** mode, click **Preview Replace in Files** first to run a cancellable background dry-run scan showing exact replacement and file counts, then click **Confirm Replace** (or **Cancel**). Replacements run off the UI thread, check cancellation cleanly between files (never leaving half-written files), write atomically while preserving each file's original text encoding (`UTF-8`, `UTF-8-BOM`, `UTF-16 LE/BE`, `Windows-1252`), line endings (`LF`/`CRLF`/`CR`), and Unix permissions, and automatically reload clean open tabs (or flag dirty tabs with the external-change banner).
+
+---
+
+## Side-by-Side Diff / Compare View
+
+Inspired by Notepad++'s Compare plugin, NotepadRS includes a built-in pure-Rust Myers O(ND) side-by-side diff viewer:
+- **Compare Active Tab with Saved**: Choose **Search -> Compare Active Tab with Saved** (or run from Command Palette) to diff your unsaved in-memory edits against the saved version on disk.
+- **Compare Two Tabs...**: Choose **Search -> Compare Two Tabs...** to compare any two open tabs (including scratchpads) with a one-click **Swap (`⇄`)** button.
+- **Navigation & Filtering**: Step through changes with **◀ Prev Diff** / **Next Diff ▶**, toggle **Only Changes** to focus exclusively on added (`+`), removed (`-`), and modified (`~`) rows, or press **`Esc`** to return to editing.
+- **Bounded Safety**: Inputs exceeding 25,000 lines or 2,048 Myers edit steps fall back safely with a clear truncation notice so huge diffs never freeze the UI.
 
 ---
 

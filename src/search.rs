@@ -1,10 +1,30 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use regex::{Regex, RegexBuilder};
 use walkdir::WalkDir;
 
 use crate::document::{byte_to_char_index, decode_bytes, encode_text, Document};
 use crate::fs_util::{atomic_write_regular_file, read_regular_file_bounded};
+
+/// Thread-safe progress counters and cancellation flag for background directory scans/replaces.
+#[derive(Debug, Default)]
+pub struct SearchProgress {
+    pub files_scanned: AtomicUsize,
+    pub files_matched: AtomicUsize,
+    pub hits_or_replacements: AtomicUsize,
+    pub cancelled: AtomicBool,
+}
+
+impl SearchProgress {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
 
 /// Configuration for Find & Replace operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +117,7 @@ pub struct MultiSearchReport {
     pub files_searched: usize,
     pub files_matched: usize,
     pub truncated: bool,
+    pub cancelled: bool,
     pub error: Option<String>,
 }
 
@@ -323,6 +344,14 @@ pub fn search_open_tabs(documents: &[Document], opts: &SearchOptions) -> MultiSe
 
 /// Recursively searches text files in `opts.directory`, skipping binary files and common build dirs.
 pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
+    search_in_files_with_progress(opts, &SearchProgress::default())
+}
+
+/// Cancellable, progress-reporting recursive file search suitable for background worker threads.
+pub fn search_in_files_with_progress(
+    opts: &FindInFilesOptions,
+    progress: &SearchProgress,
+) -> MultiSearchReport {
     let mut report = MultiSearchReport {
         query: opts.search.query.clone(),
         ..Default::default()
@@ -354,6 +383,10 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
         .filter_entry(|e| !is_ignored_dir(e.path(), e.depth()));
 
     for entry in walker.flatten() {
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }
@@ -369,6 +402,7 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
         }
 
         report.files_searched += 1;
+        progress.files_scanned.fetch_add(1, Ordering::Relaxed);
         let (text, _, _) = decode_bytes(&bytes);
         let matches = find_all_with_regex(&text, &re);
         if matches.is_empty() {
@@ -376,6 +410,7 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
         }
 
         report.files_matched += 1;
+        progress.files_matched.fetch_add(1, Ordering::Relaxed);
         let target = SearchTarget::DiskFile {
             path: path.to_path_buf(),
         };
@@ -395,6 +430,9 @@ pub fn search_in_files(opts: &FindInFilesOptions) -> MultiSearchReport {
                 line_preview,
                 preview_match_range,
             });
+            progress
+                .hits_or_replacements
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -409,6 +447,7 @@ pub struct BulkReplaceReport {
     pub total_replacements: usize,
     pub modified_paths: Vec<PathBuf>,
     pub write_errors: Vec<String>,
+    pub cancelled: bool,
     pub error: Option<String>,
 }
 
@@ -420,6 +459,16 @@ pub struct BulkReplaceReport {
 /// - Preserves each file's detected `TextEncoding` and `LineEnding`.
 /// - Writes atomically via `atomic_write_regular_file` when `dry_run == false`.
 pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplaceReport {
+    replace_in_files_with_progress(opts, dry_run, &SearchProgress::default())
+}
+
+/// Cancellable, progress-reporting recursive Replace in Files suitable for background workers.
+/// Cancellation is checked between files so every already-modified file completes atomically.
+pub fn replace_in_files_with_progress(
+    opts: &FindInFilesOptions,
+    dry_run: bool,
+    progress: &SearchProgress,
+) -> BulkReplaceReport {
     let mut report = BulkReplaceReport::default();
     if opts.search.query.is_empty() {
         return report;
@@ -447,6 +496,10 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
         .filter_entry(|e| !is_ignored_dir(e.path(), e.depth()));
 
     for entry in walker.flatten() {
+        if progress.is_cancelled() {
+            report.cancelled = true;
+            break;
+        }
         if entry.path_is_symlink() || !entry.file_type().is_file() {
             continue;
         }
@@ -462,6 +515,7 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
         }
 
         report.files_scanned += 1;
+        progress.files_scanned.fetch_add(1, Ordering::Relaxed);
         let (text, encoding, line_ending) = decode_bytes(&bytes);
 
         if dry_run {
@@ -470,6 +524,10 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
                 report.files_modified += 1;
                 report.total_replacements += count;
                 report.modified_paths.push(path.to_path_buf());
+                progress.files_matched.fetch_add(1, Ordering::Relaxed);
+                progress
+                    .hits_or_replacements
+                    .fetch_add(count, Ordering::Relaxed);
             }
             continue;
         }
@@ -486,6 +544,10 @@ pub fn replace_in_files(opts: &FindInFilesOptions, dry_run: bool) -> BulkReplace
                 report.files_modified += 1;
                 report.total_replacements += count;
                 report.modified_paths.push(path.to_path_buf());
+                progress.files_matched.fetch_add(1, Ordering::Relaxed);
+                progress
+                    .hits_or_replacements
+                    .fetch_add(count, Ordering::Relaxed);
             }
             Err(e) => {
                 report.write_errors.push(format!("{}: {e}", path.display()));
@@ -913,5 +975,38 @@ mod tests {
         assert_eq!(next_match_index(&res.matches, 12, false, true), Some(1));
         assert_eq!(next_match_index(&res.matches, 0, false, true), Some(2));
         assert_eq!(next_match_index(&res.matches, 0, false, false), None);
+    }
+
+    #[test]
+    fn cancelled_search_and_replace_halt_cleanly_without_partial_writes() {
+        let dir = tempdir().unwrap();
+        let f1 = dir.path().join("a.txt");
+        let f2 = dir.path().join("b.txt");
+        fs::write(&f1, "needle one\n").unwrap();
+        fs::write(&f2, "needle two\n").unwrap();
+
+        let opts = FindInFilesOptions {
+            search: SearchOptions {
+                query: "needle".to_owned(),
+                replace_with: "replaced".to_owned(),
+                ..Default::default()
+            },
+            directory: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let progress = SearchProgress::default();
+        progress.cancel();
+
+        let search_rep = search_in_files_with_progress(&opts, &progress);
+        assert!(search_rep.cancelled);
+        assert_eq!(search_rep.files_searched, 0);
+        assert!(search_rep.hits.is_empty());
+
+        let rep = replace_in_files_with_progress(&opts, false, &progress);
+        assert!(rep.cancelled);
+        assert_eq!(rep.files_modified, 0);
+        assert_eq!(fs::read_to_string(&f1).unwrap(), "needle one\n");
+        assert_eq!(fs::read_to_string(&f2).unwrap(), "needle two\n");
     }
 }

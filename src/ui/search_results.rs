@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Key, RichText, TextFormat, Ui};
 
 use crate::search::{
-    BulkReplaceReport, FileSearchHit, MultiSearchReport, SearchOptions, SearchTarget,
+    BulkReplaceReport, FileSearchHit, MultiSearchReport, SearchOptions, SearchProgress,
+    SearchTarget,
 };
 
 /// Scope for the bottom Search Results panel.
@@ -51,16 +53,19 @@ pub enum SearchResultsAction {
     ReplaceInOpenTabs,
     PreviewReplaceInFiles,
     ConfirmReplaceInFiles,
+    CancelTask,
     Close,
 }
 
 pub fn show_search_results_panel(
     state: &mut SearchResultsState,
     workspace_root: Option<&PathBuf>,
+    active_progress: Option<(&str, &SearchProgress)>,
     dark_mode: bool,
     ui: &mut Ui,
 ) -> Option<SearchResultsAction> {
     let mut action = None;
+    let is_busy = active_progress.is_some();
 
     // Seed directory input with workspace folder if currently empty.
     if state.directory_input.is_empty() {
@@ -106,7 +111,7 @@ pub fn show_search_results_panel(
                 query_edit.request_focus();
                 state.request_focus_query = false;
             }
-            if query_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            if !is_busy && query_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 action = Some(SearchResultsAction::RunSearch);
                 query_edit.request_focus();
             }
@@ -136,7 +141,10 @@ pub fn show_search_results_panel(
                 state.replace_preview = None;
             }
 
-            if ui.button("Find All").clicked() {
+            if ui
+                .add_enabled(!is_busy, egui::Button::new("Find All"))
+                .clicked()
+            {
                 action = Some(SearchResultsAction::RunSearch);
             }
 
@@ -167,7 +175,10 @@ pub fn show_search_results_panel(
             match state.scope {
                 MultiSearchScope::OpenTabs => {
                     if ui
-                        .add_enabled(has_query, egui::Button::new("Replace in Open Tabs"))
+                        .add_enabled(
+                            has_query && !is_busy,
+                            egui::Button::new("Replace in Open Tabs"),
+                        )
                         .on_hover_text("Replaces across all open tabs (each tab can be undone)")
                         .clicked()
                     {
@@ -176,7 +187,10 @@ pub fn show_search_results_panel(
                 }
                 MultiSearchScope::Directory => {
                     if ui
-                        .add_enabled(has_query, egui::Button::new("Preview Replace in Files"))
+                        .add_enabled(
+                            has_query && !is_busy,
+                            egui::Button::new("Preview Replace in Files"),
+                        )
                         .on_hover_text(
                             "Dry-run scan showing exact files & occurrences before modifying disk",
                         )
@@ -191,10 +205,13 @@ pub fn show_search_results_panel(
                                 preview.total_replacements, preview.files_modified
                             );
                             if ui
-                                .button(
-                                    RichText::new(label)
-                                        .strong()
-                                        .color(Color32::from_rgb(235, 165, 55)),
+                                .add_enabled(
+                                    !is_busy,
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .strong()
+                                            .color(Color32::from_rgb(235, 165, 55)),
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -208,6 +225,12 @@ pub fn show_search_results_panel(
                                 RichText::new(format!("Replace error: {err}"))
                                     .size(11.5)
                                     .color(Color32::from_rgb(235, 95, 90)),
+                            );
+                        } else if preview.cancelled {
+                            ui.label(
+                                RichText::new("Dry-run cancelled.")
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(235, 165, 55)),
                             );
                         } else {
                             ui.label(
@@ -233,10 +256,13 @@ pub fn show_search_results_panel(
                 if dir_edit.changed() {
                     state.replace_preview = None;
                 }
-                if dir_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if !is_busy && dir_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     action = Some(SearchResultsAction::RunSearch);
                 }
-                if ui.button("Browse...").clicked() {
+                if ui
+                    .add_enabled(!is_busy, egui::Button::new("Browse..."))
+                    .clicked()
+                {
                     state.replace_preview = None;
                     action = Some(SearchResultsAction::PickDirectory);
                 }
@@ -251,8 +277,37 @@ pub fn show_search_results_panel(
                 if filter_edit.changed() {
                     state.replace_preview = None;
                 }
-                if filter_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                if !is_busy && filter_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     action = Some(SearchResultsAction::RunSearch);
+                }
+            });
+        }
+
+        // Live progress banner while a background disk search or replace is running
+        if let Some((label, progress)) = active_progress {
+            let scanned = progress.files_scanned.load(Ordering::Relaxed);
+            let matched = progress.files_matched.load(Ordering::Relaxed);
+            let hits = progress.hits_or_replacements.load(Ordering::Relaxed);
+            let cancelling = progress.is_cancelled();
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let status_text = if cancelling {
+                    format!("Cancelling {label}... ({scanned} files scanned)")
+                } else {
+                    format!(
+                        "{label}... {scanned} file(s) scanned, {matched} matched ({hits} hit(s))"
+                    )
+                };
+                ui.label(
+                    RichText::new(status_text)
+                        .size(12.0)
+                        .color(ui.visuals().hyperlink_color),
+                );
+                if ui
+                    .add_enabled(!cancelling, egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    action = Some(SearchResultsAction::CancelTask);
                 }
             });
         }
@@ -269,23 +324,20 @@ pub fn show_search_results_panel(
                 return;
             }
 
-            let summary = if report.truncated {
-                format!(
-                    "Search \"{}\": {}+ hits in {} file(s) ({} searched, truncated)",
-                    report.query,
-                    report.hits.len(),
-                    report.files_matched,
-                    report.files_searched
-                )
-            } else {
-                format!(
-                    "Search \"{}\": {} hit(s) in {} file(s) ({} searched)",
-                    report.query,
-                    report.hits.len(),
-                    report.files_matched,
-                    report.files_searched
-                )
+            let suffix = match (report.truncated, report.cancelled) {
+                (true, true) => ", truncated, cancelled",
+                (true, false) => ", truncated",
+                (false, true) => ", cancelled",
+                (false, false) => "",
             };
+            let plus = if report.truncated { "+" } else { "" };
+            let summary = format!(
+                "Search \"{}\": {}{plus} hit(s) in {} file(s) ({} searched{suffix})",
+                report.query,
+                report.hits.len(),
+                report.files_matched,
+                report.files_searched
+            );
             ui.label(
                 RichText::new(summary)
                     .size(12.0)

@@ -11,6 +11,8 @@ NotepadRS combines Notepad++'s effortless scratchpad workflow with modern side-b
 - **Drag-to-Reorder**: Click and drag any tab left or right in the tab bar to reorder your tabs. Active and split-view tab indices stay synchronized automatically.
 - **Quick Actions**:
   - **Middle-click** any tab to close it.
+  - **Reopen Closed Tab (`Ctrl+Shift+T`)**: Restores the most recently closed disk file or unsaved scratchpad (bounded history of up to 20 tabs / 8 MB in memory).
+  - **Recent Files (`File -> Recent Files`)**: Remembers up to 15 recently opened or saved file paths across restarts, with one-click reopen and **Clear Recent Files**.
   - **Right-click** any tab for a context menu (**Open in Split View**, **Copy Full Path**, **Close**, **Close Others**, **Close All**).
   - Unsaved changes show a **dirty indicator dot** (`●`) on the tab and a leading `*` in the window title.
   - Explicitly closing a tab with unsaved changes opens a confirmation dialog (**Save**, **Don't Save**, **Cancel**).
@@ -23,7 +25,7 @@ Just like Notepad++, you never have to save a temporary note before closing Note
 
 1. While you edit, NotepadRS debounces session writes (every ~1.2 seconds) and also performs a final save automatically on exit.
 2. Untitled scratchpads and unsaved edits to disk-backed files are written atomically to `backups/` alongside `session.json`.
-3. On next launch, NotepadRS restores all open tabs, unsaved scratchpad contents, dirty file buffers, per-tab bookmarks, your workspace folder, and Preferences (dark/light UI mode, syntax theme, font family, font size, tab width, spaces vs hard tabs, word wrap, line numbers, sidebar, split view, and Markdown preview state).
+3. On next launch, NotepadRS restores all open tabs, unsaved scratchpad contents, dirty file buffers, per-tab bookmarks, recent files, your workspace folder, and Preferences (dark/light UI mode, syntax theme, font family, font size, tab width, spaces vs hard tabs, word wrap, line numbers, whitespace & EOL symbols, sidebar, split view, and Markdown preview state).
 
 ---
 
@@ -32,7 +34,7 @@ Just like Notepad++, you never have to save a temporary note before closing Note
 Press `Ctrl+,` (`Cmd+,` on macOS) or choose **Edit -> Preferences...** to customize your editing environment:
 - **Indentation**: Set **Tab width** (`1–8` columns, with quick `2` / `4` / `8` presets) and choose between **Spaces** (default) or **Hard Tabs (`\t`)**.
 - **Syntax Color Theme**: Keep **Auto (Follow Dark/Light)** or pick any built-in `syntect` color scheme (such as `base16-ocean.dark`, `Solarized (dark)`, `Solarized (light)`, `InspiredGitHub`, `base16-eighties.dark`, `base16-mocha.dark`, or `base16-ocean.light`).
-- **Typography & Display**: Toggle **Monospace** vs **Proportional** font family, adjust **Font size** (`9–36 pt`), **Dark UI Mode**, **Word Wrap**, and **Line Numbers**, or click **Reset Defaults**.
+- **Typography & Display**: Toggle **Monospace** vs **Proportional** font family, adjust **Font size** (`9–36 pt`), **Dark UI Mode**, **Word Wrap**, **Line Numbers**, and **Show Whitespace & EOL**, or click **Reset Defaults**.
 
 ---
 
@@ -45,6 +47,7 @@ NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or 
 - `Ctrl+Z` / `Ctrl+Y` (`Cmd+Shift+Z`) applies to the active document when an editor pane has focus (or no text input is focused), leaving native input undo intact while typing in the Find bar, Replace box, Sidebar filter, or Plugin Manager fields.
 - Every programmatic edit participates in the exact same undo history—so you can cleanly undo:
   - **Replace**, **Replace All**, and **Replace in Open Tabs**
+  - **Move Line Up / Down** (`Alt+Up` / `Alt+Down`) and **Toggle Line Comment** (`Ctrl+/`)
   - **Delete Bookmarked Lines**
   - **Duplicate Current Line** (`Ctrl+D`)
   - **Trim Trailing Whitespace**
@@ -52,6 +55,18 @@ NotepadRS maintains a per-tab bounded undo/redo stack (up to **200 entries** or 
   - Clicking a **Markdown task checkbox** in the preview pane
   - Applying a **WASM plugin** transform
   - **Reload from Disk**
+
+### Move Line Up / Down (`Alt+Up` / `Alt+Down`) & Toggle Line Comment (`Ctrl+/`)
+
+- **Move Line Up / Down**: Press `Alt+Up` or `Alt+Down` (or use the **Edit** menu / Command Palette) to shift the current line or multi-line selection up or down while preserving your selection span.
+- **Toggle Line Comment**: Press `Ctrl+/` (`Cmd+/` on macOS) to comment or uncomment the active line or selection using the syntax-detected language's comment token (`//` for Rust/C/C++/JS/TS/Go/Java, `#` for Python/Shell/YAML/TOML/Ruby/Makefile/INI, `--` for SQL/Lua/Haskell, `;` for Lisp/Clojure, `%` for LaTeX). Mixed-indentation blocks align comments cleanly at the minimum common indent.
+
+### Show Whitespace & EOL Symbols
+
+Toggle **View -> Show Whitespace & EOL** (or inside **Preferences**, `Ctrl+,`) to display subtle low-contrast visual markers on visible lines without altering document text:
+- Centered dots (`·`) for spaces
+- Arrows (`→`) for hard tabs (`\t`)
+- Compact `LF` / `CRLF` / `CR` end-of-line pills at the end of every real newline
 
 ### Classic Notepad++ Bookmarks (`Ctrl+F2` / `F2` / `Shift+F2`)
 
@@ -109,9 +124,9 @@ Toggle the resizable right-hand GFM Markdown preview with `Ctrl+Shift+M` (`Cmd+S
 
 ---
 
-## Syntax Highlighting, Large-File Performance, Line Endings, Encodings & Status Bar
+## Syntax Highlighting, Large-File Fast Mode, Line Endings, Encodings & Status Bar
 
-- **Syntax Highlighting & Large-File Performance**: Automatic language detection by file extension and `#!` shebang lines, selectable `syntect` themes in **Preferences (`Ctrl+,`)**, and manual language override via the **Language** menu or status bar. Each document maintains a synchronized **`ropey::Rope`** line/character index for fast `O(log N)` line/column calculations, and files larger than 256 KB use an `O(1)` `doc_revision`-keyed `LayoutJob` cache to avoid hashing the full buffer on every frame.
+- **Syntax Highlighting & Large-File Fast Mode**: Automatic language detection by file extension and `#!` shebang lines, selectable `syntect` themes in **Preferences (`Ctrl+,`)**, and manual language override via the **Language** menu or status bar. Each document maintains a synchronized **`ropey::Rope`** index for `O(log N)` line/column calculations and an 8-entry LRU `LayoutJob` cache (using `O(1)` `doc_revision` keys above 256 KB). Files **≥ 4 MB** (up to the 64 MB cap) automatically open in the instant **Read-Only Virtualized Large-File Viewer**—rendering only visible rows per frame while preserving clickable gutter bookmarks, inline search-match highlighting, Go to Line (`Ctrl+G`), and right-click Copy Line—with a one-click **"Switch to Full Editor"** button whenever you want full editing.
 - **Pixel-Aligned Line Numbers & Bookmark Gutter**: Dynamic gutter width scales automatically with line count, renders clickable blue bookmark dots, and stays visually aligned with wrapped lines when **Word Wrap** (`Alt+Z`) is enabled.
 - **Line Endings (EOL)**: Detects and preserves **Unix (`LF`)**, **Windows (`CRLF`)**, and **Macintosh (`CR`)**. Convert anytime via **Edit -> EOL Conversion** or the status bar.
 - **Text Encodings**: Detects and round-trips **UTF-8**, **UTF-8-BOM**, **UTF-16 LE**, **UTF-16 BE**, and **ANSI (Windows-1252)**. Change anytime via the **Encoding** menu or status bar.

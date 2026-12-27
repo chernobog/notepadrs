@@ -154,6 +154,12 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
         ("File", "New Scratchpad Tab", "Ctrl+N", MenuAction::NewTab),
         ("File", "Open File...", "Ctrl+O", MenuAction::OpenFiles),
         ("File", "Open Notes Folder...", "", MenuAction::OpenFolder),
+        (
+            "File",
+            "Reopen Closed Tab",
+            "Ctrl+Shift+T",
+            MenuAction::ReopenClosedTab,
+        ),
         ("File", "Save", "Ctrl+S", MenuAction::Save),
         ("File", "Save As...", "Ctrl+Shift+S", MenuAction::SaveAs),
         ("File", "Save All", "", MenuAction::SaveAll),
@@ -161,6 +167,19 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
         ("File", "Close Tab", "Ctrl+W", MenuAction::CloseActiveTab),
         ("Edit", "Undo", "Ctrl+Z", MenuAction::Undo),
         ("Edit", "Redo", "Ctrl+Y", MenuAction::Redo),
+        ("Edit", "Move Line Up", "Alt+Up", MenuAction::MoveLinesUp),
+        (
+            "Edit",
+            "Move Line Down",
+            "Alt+Down",
+            MenuAction::MoveLinesDown,
+        ),
+        (
+            "Edit",
+            "Toggle Line Comment",
+            "Ctrl+/",
+            MenuAction::ToggleLineComment,
+        ),
         (
             "Edit",
             "Duplicate Current Line",
@@ -188,6 +207,13 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
             MenuAction::FindInOpenTabs,
         ),
         ("Search", "Find in Files...", "", MenuAction::FindInFiles),
+        (
+            "Search",
+            "Compare Active Tab with Saved",
+            "",
+            MenuAction::CompareWithSaved,
+        ),
+        ("Search", "Compare Two Tabs...", "", MenuAction::CompareTabs),
         (
             "Search",
             "Quick Switcher...",
@@ -235,6 +261,12 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
             "Bookmark: Clear All Bookmarks",
             "",
             MenuAction::ClearBookmarks,
+        ),
+        (
+            "View",
+            "Toggle Show Whitespace & EOL",
+            "",
+            MenuAction::ToggleShowWhitespace,
         ),
         (
             "View",
