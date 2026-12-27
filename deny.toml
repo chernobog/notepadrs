@@ -8,7 +8,12 @@ no-default-features = false
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # Transitive via eframe 0.38.1 -> accesskit_unix 0.24.2 -> zbus ^5.19 (atspi-common 0.13.0).
+    # Upstream fix requires zbus 6.x; no patched 5.x or accesskit_unix release is available yet.
+    # Impact is limited to a Linux AT-SPI D-Bus client disconnect (DoS); remove once upstream upgrades.
+    { id = "RUSTSEC-2026-0724", reason = "Transitive via accesskit_unix 0.24.2 (zbus ^5.19); no upstream fix available yet; Linux AT-SPI D-Bus disconnect only" },
+]
 
 [licenses]
 version = 2
