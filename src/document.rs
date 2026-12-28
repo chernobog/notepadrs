@@ -364,11 +364,18 @@ impl Document {
     /// Maximum file size opened directly into the in-memory editor buffer (64 MB).
     pub const MAX_OPEN_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-    /// Loads a document from disk, enforcing size bounds and auto-detecting encoding and line endings.
+    /// Loads a document from disk, rejecting non-regular special files (FIFOs/devices/sockets),
+    /// enforcing size bounds, and auto-detecting encoding and line endings.
     pub fn open_from_path(id: u64, path: PathBuf, detected_language: String) -> io::Result<Self> {
         use std::io::Read;
 
         let meta = fs::metadata(&path)?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot open non-regular file (directory, FIFO/pipe, socket, or device)",
+            ));
+        }
         if meta.len() > Self::MAX_OPEN_FILE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -381,7 +388,25 @@ impl Document {
         }
 
         let file = fs::File::open(&path)?;
-        let mut bytes = Vec::with_capacity(meta.len().min(Self::MAX_OPEN_FILE_BYTES) as usize);
+        let fd_meta = file.metadata()?;
+        if !fd_meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot open non-regular file (directory, FIFO/pipe, socket, or device)",
+            ));
+        }
+        if fd_meta.len() > Self::MAX_OPEN_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "File is too large ({} MB; limit is {} MB)",
+                    fd_meta.len() / (1024 * 1024),
+                    Self::MAX_OPEN_FILE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+
+        let mut bytes = Vec::with_capacity(fd_meta.len().min(Self::MAX_OPEN_FILE_BYTES) as usize);
         file.take(Self::MAX_OPEN_FILE_BYTES + 1)
             .read_to_end(&mut bytes)?;
         if (bytes.len() as u64) > Self::MAX_OPEN_FILE_BYTES {
@@ -513,10 +538,11 @@ impl Document {
         }
     }
 
-    /// Saves the document to its current path (or a new path for Save As).
+    /// Atomically saves the document to its current path (or a new path for Save As),
+    /// preserving valid symlink targets while preventing partial writes on crash.
     pub fn save_to_path(&mut self, path: &Path) -> io::Result<()> {
         let bytes = encode_text(&self.content, self.encoding, self.line_ending);
-        fs::write(path, bytes)?;
+        crate::fs_util::atomic_write_document_preserving_symlink(path, &bytes)?;
         self.path = Some(path.to_path_buf());
         self.canonical_path = Some(canonicalize_lossy(path));
         if let Some(name) = path.file_name() {
@@ -1665,5 +1691,42 @@ mod tests {
         assert_eq!(doc.rope_line(1).as_deref(), Some("🦀 rust"));
         assert_eq!(doc.rope_line(2).as_deref(), Some("last"));
         assert_eq!(doc.rope_line(3), None);
+    }
+
+    #[test]
+    fn open_from_path_rejects_directories_and_unix_devices_and_save_preserves_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        // Opening a directory must fail cleanly.
+        assert!(
+            Document::open_from_path(1, dir.path().to_path_buf(), "Plain Text".to_owned()).is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            // Opening a character device like /dev/zero must fail immediately without blocking.
+            let dev_zero = PathBuf::from("/dev/zero");
+            if dev_zero.exists() {
+                let err =
+                    Document::open_from_path(2, dev_zero, "Plain Text".to_owned()).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+
+            // Saving through a symlink updates the target atomically without clobbering the link.
+            let real = dir.path().join("target.txt");
+            fs::write(&real, "original").unwrap();
+            let link = dir.path().join("linked.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+
+            let mut doc =
+                Document::open_from_path(3, link.clone(), "Plain Text".to_owned()).unwrap();
+            doc.apply_edit("updated via link".to_owned(), None);
+            doc.save_to_path(&link).unwrap();
+
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(fs::read_to_string(&real).unwrap(), "updated via link");
+        }
     }
 }

@@ -343,12 +343,16 @@ impl NotepadRsApp {
                         let updated = match target {
                             OutputTarget::ReplaceSelection => {
                                 if let Some((start_char, end_char)) = selection_range {
-                                    let b_start = self.documents[doc_idx].char_to_byte(start_char);
-                                    let b_end = self.documents[doc_idx].char_to_byte(end_char);
+                                    let lo_char = start_char.min(end_char);
+                                    let hi_char = start_char.max(end_char);
+                                    let b_start = self.documents[doc_idx].char_to_byte(lo_char);
+                                    let b_end = self.documents[doc_idx].char_to_byte(hi_char);
                                     let mut text = self.documents[doc_idx].content.clone();
-                                    text.replace_range(b_start..b_end, &new_text);
-                                    let new_end = start_char + new_text.chars().count();
-                                    new_selection = Some((start_char, new_end));
+                                    let lo = b_start.min(b_end).min(text.len());
+                                    let hi = b_start.max(b_end).min(text.len());
+                                    text.replace_range(lo..hi, &new_text);
+                                    let new_end = lo_char + new_text.chars().count();
+                                    new_selection = Some((lo_char, new_end));
                                     text
                                 } else {
                                     new_text

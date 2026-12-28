@@ -203,24 +203,64 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Builds the canonical domain-separated payload signed by Ed25519 (`notepadrs-plugin-v2`).
+/// Parses and cryptographically validates a 64-hex-char Ed25519 verifying key
+/// (must be a canonical `y < 2^255 - 19`, on-curve, non-weak point).
+pub fn parse_verifying_key_hex(pk_hex: &str) -> Result<VerifyingKey, String> {
+    let trimmed = pk_hex.trim();
+    let pk_bytes = hex::decode(trimmed).map_err(|e| format!("Malformed public_key hex: {e}"))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| "Ed25519 public key must be 32 bytes (64 hex chars)".to_owned())?;
+    // Reject non-canonical y-coordinates (y >= p = 2^255 - 19 = 0x7fff...ffed in little-endian).
+    let non_canonical_y = pk_arr[0] >= 0xed
+        && pk_arr[1..31].iter().all(|&b| b == 0xff)
+        && (pk_arr[31] & 0x7f) == 0x7f;
+    if non_canonical_y {
+        return Err("Non-canonical Ed25519 public key encoding (y >= p)".to_owned());
+    }
+    let vk = VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|e| format!("Invalid Ed25519 public key: {e}"))?;
+    if vk.is_weak() {
+        return Err("Weak (small-order) Ed25519 public key rejected".to_owned());
+    }
+    Ok(vk)
+}
+
+/// Builds the canonical domain-separated payload signed by Ed25519 (`notepadrs-plugin-v3`).
 ///
-/// Binds `id`, `version`, `wasm` filename, `wasm_sha256`, sorted `capabilities`, `limits`,
-/// and sorted `commands` (`id`, `export`, `title`) so an attacker cannot tamper with ANY
-/// security-relevant field of `plugin.toml` without invalidating the Ed25519 signature.
+/// Binds `id`, `name`, `version`, `author`, `description`, `wasm` filename, `wasm_sha256`,
+/// sorted `capabilities`, `limits`, and sorted `commands` (`id`, `export`, `title`) so an
+/// attacker cannot tamper with ANY security- or identity-relevant field of `plugin.toml`
+/// (including UI approval metadata) without invalidating the Ed25519 signature.
 pub fn canonical_signing_payload(manifest: &PluginManifest, wasm_sha256: &str) -> Vec<u8> {
     let caps: Vec<&str> = manifest.capabilities.iter().map(|c| c.as_str()).collect();
     let mut cmds: Vec<String> = manifest
         .commands
         .iter()
-        .map(|c| format!("{}\t{}\t{}", c.id, c.export, c.title))
+        .map(|c| {
+            format!(
+                "{}:{}\t{}:{}\t{}:{}",
+                c.id.len(),
+                c.id,
+                c.export.len(),
+                c.export,
+                c.title.len(),
+                c.title
+            )
+        })
         .collect();
     cmds.sort();
 
     let payload = format!(
-        "notepadrs-plugin-v2\nid={}\nversion={}\nwasm={}\nwasm_sha256={}\ncapabilities={}\nmax_memory_mb={}\nmax_fuel={}\ncommands={}\n",
+        "notepadrs-plugin-v3\nid={}\nname={}:{}\nversion={}\nauthor={}:{}\ndescription={}:{}\nwasm={}\nwasm_sha256={}\ncapabilities={}\nmax_memory_mb={}\nmax_fuel={}\ncommands={}\n",
         manifest.id,
+        manifest.name.len(),
+        manifest.name,
         manifest.version,
+        manifest.author.len(),
+        manifest.author,
+        manifest.description.len(),
+        manifest.description,
         manifest.wasm,
         wasm_sha256.to_ascii_lowercase(),
         caps.join(","),
@@ -250,6 +290,8 @@ pub fn sign_plugin(
     wasm_bytes: &[u8],
     secret_key_hex: &str,
 ) -> Result<PluginSignatureBundle, String> {
+    manifest.validate()?;
+
     let mut secret_vec =
         hex::decode(secret_key_hex.trim()).map_err(|e| format!("Invalid secret key hex: {e}"))?;
     let mut secret_arr: [u8; 32] = match secret_vec.as_slice().try_into() {
@@ -278,6 +320,12 @@ pub fn sign_plugin(
 
 /// Verifies a plugin's SHA-256 digest and (if present) strict Ed25519 signature.
 pub fn verify_plugin_package(manifest: &PluginManifest, wasm_bytes: &[u8]) -> VerificationStatus {
+    if let Err(reason) = manifest.validate() {
+        return VerificationStatus::InvalidSignature {
+            reason: format!("Invalid plugin manifest: {reason}"),
+        };
+    }
+
     let actual_sha256 = compute_sha256_hex(wasm_bytes);
 
     if let Some(expected) = &manifest.sha256 {
@@ -292,28 +340,10 @@ pub fn verify_plugin_package(manifest: &PluginManifest, wasm_bytes: &[u8]) -> Ve
 
     match (&manifest.public_key, &manifest.signature) {
         (Some(pk_hex), Some(sig_hex)) => {
-            let pk_bytes = match hex::decode(pk_hex.trim()) {
-                Ok(b) => b,
-                Err(e) => {
-                    return VerificationStatus::InvalidSignature {
-                        reason: format!("Malformed public_key hex: {e}"),
-                    };
-                }
-            };
-            let pk_arr: [u8; 32] = match pk_bytes.try_into() {
-                Ok(a) => a,
-                Err(_) => {
-                    return VerificationStatus::InvalidSignature {
-                        reason: "public_key must be 32 bytes (64 hex chars)".to_owned(),
-                    };
-                }
-            };
-            let verifying_key = match VerifyingKey::from_bytes(&pk_arr) {
+            let verifying_key = match parse_verifying_key_hex(pk_hex) {
                 Ok(vk) => vk,
-                Err(e) => {
-                    return VerificationStatus::InvalidSignature {
-                        reason: format!("Invalid Ed25519 public key: {e}"),
-                    };
+                Err(reason) => {
+                    return VerificationStatus::InvalidSignature { reason };
                 }
             };
 
@@ -491,6 +521,32 @@ mod tests {
             verify_plugin_package(&raised_limits, wasm),
             VerificationStatus::InvalidSignature { .. }
         ));
+
+        // Tampering with UI display metadata (name, author, description) breaks Ed25519 signature.
+        let mut spoofed_name = manifest.clone();
+        spoofed_name.name = "Official Trusted Formatter".to_owned();
+        assert!(matches!(
+            verify_plugin_package(&spoofed_name, wasm),
+            VerificationStatus::InvalidSignature { .. }
+        ));
+
+        let mut spoofed_author = manifest.clone();
+        spoofed_author.author = "NotepadRS Maintainers".to_owned();
+        assert!(matches!(
+            verify_plugin_package(&spoofed_author, wasm),
+            VerificationStatus::InvalidSignature { .. }
+        ));
+
+        let mut spoofed_desc = manifest.clone();
+        spoofed_desc.description = "Completely safe description".to_owned();
+        assert!(matches!(
+            verify_plugin_package(&spoofed_desc, wasm),
+            VerificationStatus::InvalidSignature { .. }
+        ));
+
+        // Non-canonical / off-curve 64-hex public key is rejected by parse_verifying_key_hex.
+        assert!(parse_verifying_key_hex(&"ff".repeat(32)).is_err());
+        assert!(parse_verifying_key_hex(&keys.public_key_hex).is_ok());
     }
 
     #[test]

@@ -198,6 +198,12 @@ pub fn execute_wasm_command(
     limits: &PluginLimits,
     input: &PluginInput,
 ) -> Result<PluginOutput, PluginRuntimeError> {
+    if (wasm_bytes.len() as u64) > crate::plugins::manifest::MAX_WASM_BYTES {
+        return Err(PluginRuntimeError::InvalidModule(format!(
+            "WebAssembly module exceeds maximum allowed size ({} bytes)",
+            crate::plugins::manifest::MAX_WASM_BYTES
+        )));
+    }
     if !wasm_bytes.starts_with(b"\0asm") {
         return Err(PluginRuntimeError::InvalidModule(
             "expected binary WebAssembly module (missing \\0asm magic header)".to_owned(),
@@ -348,6 +354,21 @@ fn charge_host_fuel(caller: &mut Caller<'_, SandboxState>, bytes: usize) -> bool
     true
 }
 
+fn charge_host_bytes(caller: &mut Caller<'_, SandboxState>, bytes: usize) -> bool {
+    let cost = (bytes / HOST_BYTES_PER_FUEL) as u64;
+    if cost == 0 {
+        return true;
+    }
+    let remaining = caller.get_fuel().unwrap_or(0);
+    if remaining < cost {
+        let _ = caller.set_fuel(0);
+        caller.data_mut().host_fuel_exhausted = true;
+        return false;
+    }
+    let _ = caller.set_fuel(remaining - cost);
+    true
+}
+
 /// Strips control characters and BiDi override characters from plugin-supplied strings.
 pub fn sanitize_ui_text(raw: &str) -> String {
     raw.chars()
@@ -407,6 +428,9 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
             "notepadrs",
             "host_read_input",
             |mut caller: Caller<'_, SandboxState>, dst_ptr: i32, max_len: i32| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 if dst_ptr < 0 || max_len < 0 {
                     return ABI_ERR_INVALID_ARG;
                 }
@@ -420,7 +444,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 };
 
                 let to_copy = caller.data().effective_input.len().min(max_len as usize);
-                if !charge_host_fuel(&mut caller, to_copy) {
+                if !charge_host_bytes(&mut caller, to_copy) {
                     return ABI_ERR_OUT_OF_FUEL;
                 }
 
@@ -462,6 +486,9 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
             "notepadrs",
             "host_read_metadata",
             |mut caller: Caller<'_, SandboxState>, dst_ptr: i32, max_len: i32| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 if dst_ptr < 0 || max_len < 0 {
                     return ABI_ERR_INVALID_ARG;
                 }
@@ -479,7 +506,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 };
 
                 let to_copy = caller.data().metadata_bytes.len().min(max_len as usize);
-                if !charge_host_fuel(&mut caller, to_copy) {
+                if !charge_host_bytes(&mut caller, to_copy) {
                     return ABI_ERR_OUT_OF_FUEL;
                 }
                 let dst = dst_ptr as usize;
@@ -501,6 +528,9 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
             "notepadrs",
             "host_write_output",
             |mut caller: Caller<'_, SandboxState>, src_ptr: i32, len: i32| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 if src_ptr < 0 || len < 0 {
                     return ABI_ERR_INVALID_ARG;
                 }
@@ -524,7 +554,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 if end > memory.data_size(&caller) {
                     return ABI_ERR_INVALID_ARG;
                 }
-                if !charge_host_fuel(&mut caller, byte_len) {
+                if !charge_host_bytes(&mut caller, byte_len) {
                     return ABI_ERR_OUT_OF_FUEL;
                 }
 
@@ -548,6 +578,9 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
             "notepadrs",
             "host_set_notice",
             |mut caller: Caller<'_, SandboxState>, src_ptr: i32, len: i32| -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 if src_ptr < 0 || len < 0 {
                     return ABI_ERR_INVALID_ARG;
                 }
@@ -569,7 +602,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 if end > memory.data_size(&caller) {
                     return ABI_ERR_INVALID_ARG;
                 }
-                if !charge_host_fuel(&mut caller, byte_len) {
+                if !charge_host_bytes(&mut caller, byte_len) {
                     return ABI_ERR_OUT_OF_FUEL;
                 }
 
@@ -599,6 +632,9 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
              msg_ptr: i32,
              msg_len: i32|
              -> i32 {
+                if !charge_host_fuel(&mut caller, 0) {
+                    return ABI_ERR_OUT_OF_FUEL;
+                }
                 if msg_ptr < 0 || msg_len < 0 {
                     return ABI_ERR_INVALID_ARG;
                 }
@@ -622,7 +658,7 @@ fn register_host_abi(linker: &mut Linker<SandboxState>) -> Result<(), PluginRunt
                 if end > memory.data_size(&caller) {
                     return ABI_ERR_INVALID_ARG;
                 }
-                if !charge_host_fuel(&mut caller, byte_len) {
+                if !charge_host_bytes(&mut caller, byte_len) {
                     return ABI_ERR_OUT_OF_FUEL;
                 }
 
@@ -946,5 +982,20 @@ mod tests {
         );
         assert_eq!(out.notice.as_deref(), Some("Transformed!"));
         assert!(out.fuel_consumed > 0);
+    }
+
+    #[test]
+    fn rejects_oversized_wasm_module_directly() {
+        let mut huge = vec![0u8; (crate::plugins::manifest::MAX_WASM_BYTES as usize) + 1];
+        huge[..4].copy_from_slice(b"\0asm");
+        let err = execute_wasm_command(
+            &huge,
+            "cmd_noop",
+            &BTreeSet::new(),
+            &PluginLimits::default(),
+            &PluginInput::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PluginRuntimeError::InvalidModule(_)));
     }
 }

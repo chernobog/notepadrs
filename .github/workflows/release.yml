@@ -23,11 +23,11 @@ jobs:
     outputs:
       official_registry_pubkey: ${{ steps.sign.outputs.official_registry_pubkey }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build starter WASM plugins
         run: bash plugins/build_plugins.sh
       - name: Sign starter plugins & build signed registry.json (when secrets are set)
@@ -36,17 +36,29 @@ jobs:
           PLUGIN_SIGNING_KEY: ${{ secrets.PLUGIN_SIGNING_KEY }}
           REGISTRY_SIGNING_KEY: ${{ secrets.REGISTRY_SIGNING_KEY }}
         run: |
+          set -euo pipefail
+          TMP_AUTHOR_KEY=""
+          TMP_REG_KEY=""
+          trap 'rm -f "${TMP_AUTHOR_KEY}" "${TMP_REG_KEY}"' EXIT
+
           mkdir -p plugins/release-assets
           TAG="${GITHUB_REF_NAME:-v0.1.0}"
+
+          if [ -n "${PLUGIN_SIGNING_KEY}" ] || [ -n "${REGISTRY_SIGNING_KEY}" ]; then
+            cargo build --release --bin notepadrs-plugin-sign
+          fi
+          SIGN_BIN="./target/release/notepadrs-plugin-sign"
+
           if [ -n "${PLUGIN_SIGNING_KEY}" ]; then
             TMP_AUTHOR_KEY=$(mktemp /tmp/release_plugin_XXXXXX.key)
             chmod 600 "$TMP_AUTHOR_KEY"
             printf '%s\n' "$PLUGIN_SIGNING_KEY" > "$TMP_AUTHOR_KEY"
             for p in text-tools json-base64-tools hash-uuid-tools markdown-csv-tools; do
-              cargo run --release --bin notepadrs-plugin-sign -- sign "plugins/dist/$p" "$TMP_AUTHOR_KEY"
-              cargo run --release --bin notepadrs-plugin-sign -- verify "plugins/dist/$p"
+              "$SIGN_BIN" sign "plugins/dist/$p" "$TMP_AUTHOR_KEY"
+              "$SIGN_BIN" verify "plugins/dist/$p"
             done
             rm -f "$TMP_AUTHOR_KEY"
+            TMP_AUTHOR_KEY=""
           else
             echo "Note: PLUGIN_SIGNING_KEY repository secret is not set; packaging unsigned starter plugins."
           fi
@@ -62,9 +74,9 @@ jobs:
             TMP_REG_KEY=$(mktemp /tmp/release_registry_XXXXXX.key)
             chmod 600 "$TMP_REG_KEY"
             printf '%s\n' "$REGISTRY_SIGNING_KEY" > "$TMP_REG_KEY"
-            REG_PUBKEY=$(cargo run --release --bin notepadrs-plugin-sign -- pubkey "$TMP_REG_KEY")
+            REG_PUBKEY=$("$SIGN_BIN" pubkey "$TMP_REG_KEY")
             echo "official_registry_pubkey=${REG_PUBKEY}" >> "$GITHUB_OUTPUT"
-            cargo run --release --bin notepadrs-plugin-sign -- build-registry \
+            "$SIGN_BIN" build-registry \
               --registry-id io.notepadrs.official \
               --name "NotepadRS Official Starter Plugins" \
               --sequence "${GITHUB_RUN_NUMBER}" \
@@ -74,20 +86,21 @@ jobs:
               --plugins-dir plugins/dist \
               --key "$TMP_REG_KEY" \
               --out plugins/release-assets/registry.json
-            cargo run --release --bin notepadrs-plugin-sign -- verify-registry \
+            "$SIGN_BIN" verify-registry \
               plugins/release-assets/registry.json "$REG_PUBKEY"
             rm -f "$TMP_REG_KEY"
+            TMP_REG_KEY=""
           else
             echo "official_registry_pubkey=" >> "$GITHUB_OUTPUT"
             echo "Note: Set both PLUGIN_SIGNING_KEY and REGISTRY_SIGNING_KEY secrets to publish a dual-key signed registry.json."
           fi
       - name: Upload starter plugins artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: starter-plugins
           path: plugins/dist/
       - name: Upload flat plugin & registry release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: starter-release-assets
           path: plugins/release-assets/
@@ -110,13 +123,13 @@ jobs:
             archive: zip
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Download starter plugins
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: starter-plugins
           path: plugins/dist
@@ -158,7 +171,7 @@ jobs:
           Copy-Item -Recurse "plugins/dist/*" "dist/$pkg/plugins/"
           Compress-Archive -Path "dist/$pkg" -DestinationPath "dist/$pkg.zip"
       - name: Upload release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bundle-${{ matrix.target }}
           path: |
@@ -174,21 +187,23 @@ jobs:
       contents: write
     steps:
       - name: Download all release bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bundle-*
           merge-multiple: true
           path: release-assets
       - name: Download flat starter plugin & signed registry assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: starter-release-assets
           path: release-assets
       - name: Generate SHA256SUMS.txt
         working-directory: release-assets
-        run: sha256sum * > SHA256SUMS.txt
+        run: |
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: |

@@ -18,8 +18,8 @@ NotepadRS is organized into clean, focused Rust modules with **zero `unsafe` cod
 | `src/search.rs` | Single-file Find/Replace (literal + regex), Find in Open Tabs, cancellable progress-reporting Find in Files, and symlink/binary-safe atomic Replace in Files engine |
 | `src/syntax.rs` | `syntect` syntax highlighter with selectable color themes, 8-entry LRU + O(1) large-file `LayoutJob` cache, search match overlays, and matching bracket highlights |
 | `src/plugins/manifest.rs` | Strict `plugin.toml` parser, capability definitions, ID validation, and host resource ceilings |
-| `src/plugins/security.rs` | SHA-256 hashing, strict Ed25519 envelope signing/verification (`notepadrs-plugin-v2`), `CapabilityDiff`, and `plugins.lock.json` policy evaluation |
-| `src/plugins/registry.rs` | TUF-style signed `registry.json` (`notepadrs-registry-v1`), anti-rollback sequence checks, ≤ 90-day expiry checks, HTTPS-only bounded fetches, and dual-key verification |
+| `src/plugins/security.rs` | SHA-256 hashing, strict Ed25519 envelope signing/verification (`notepadrs-plugin-v3`), `CapabilityDiff`, and `plugins.lock.json` policy evaluation |
+| `src/plugins/registry.rs` | TUF-style signed `registry.json` (`notepadrs-registry-v2`), anti-rollback sequence checks, ≤ 90-day expiry checks, HTTPS-only bounded fetches, and dual-key verification |
 | `src/plugins/runtime.rs` | Pure-Rust `wasmi` interpreter sandbox, fuel metering (including host copy operations), linear memory limiter, and capability-gated Host ABI |
 | `src/plugins/manager.rs` | Plugin discovery, installation, lockfile persistence, TOCTOU pre-run re-verification, registry store, and Safe Mode |
 | `src/bin/notepadrs-plugin-sign.rs` | Ed25519 CLI (`keygen`, `pubkey`, `sign`, `verify`, `build-registry`, `sign-registry`, `verify-registry`) with secret memory zeroization |

@@ -11,7 +11,7 @@ Traditional Notepad++ plugins are native Windows DLLs loaded directly into the e
 ```mermaid
 flowchart TD
     Bundle["Plugin Bundle\n(plugin.toml + plugin.wasm)"]
-    Verify["1. Envelope Verification\nSHA-256 + Strict Ed25519\n(notepadrs-plugin-v2)"]
+    Verify["1. Envelope Verification\nSHA-256 + Strict Ed25519\n(notepadrs-plugin-v3)"]
     Lock["2. Lockfile Pinning\n(plugins.lock.json)\nDetects binary swap, key swap,\nor capability escalation"]
     TOCTOU["3. Pre-Run TOCTOU Check\nRe-reads & re-verifies BOTH\nplugin.toml & plugin.wasm on disk"]
     Sandbox["4. wasmi Interpreter Sandbox\n(Background worker thread)\nNo JIT/RWX · No WASI · No FS/Net/OS\nHard Fuel & Memory Ceilings"]
@@ -29,15 +29,15 @@ flowchart TD
   - **CPU Fuel Metering**: Default 10,000,000 instructions, strictly clamped to **50,000,000** (`HOST_MAX_FUEL`). Both WASM execution and host-copy operations consume fuel so infinite loops and memory-copy bombs terminate deterministically.
   - **Off-UI-Thread Execution**: Plugins run on a background worker thread so a heavy plugin never freezes the editor. If you edit the tab while a plugin is running, its stale text replacement is safely discarded.
 
-### 2. Full-Envelope Ed25519 Signatures (`notepadrs-plugin-v2`)
-Every distributed plugin must be signed with Ed25519 (verified using `ed25519-dalek`'s `verify_strict` to reject malleable/weak signatures). The signed payload binds **all security-critical metadata**, not just the binary hash:
-- Plugin `id`, `version`, and `wasm` filename
+### 2. Full-Envelope Ed25519 Signatures (`notepadrs-plugin-v3`)
+Every distributed plugin must be signed with Ed25519 (verified using `ed25519-dalek`'s `verify_strict` to reject malleable/weak signatures). The signed payload binds **all security- and identity-critical metadata**, not just the binary hash:
+- Plugin `id`, `name`, `version`, `author`, `description`, and `wasm` filename
 - SHA-256 digest of `plugin.wasm`
 - Sorted list of requested `capabilities`
 - Declared `commands` (`id`, `title`, `export`)
 - Resource `limits` (`max_memory_mb`, `max_fuel`)
 
-Changing even one capability, command export, or byte of `plugin.wasm` invalidates the signature immediately.
+Changing even one display field, capability, command export, or byte of `plugin.wasm` invalidates the signature immediately.
 
 ### 3. Lockfile Pinning (`plugins.lock.json`) & Anti-Privilege-Escalation
 Installing a plugin **never** auto-enables it. Every newly installed plugin starts in **`PendingApproval`** until you review its capabilities and click **Approve** in **Plugins -> Plugin Manager...** (`Ctrl+Shift+X`).

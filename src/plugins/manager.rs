@@ -13,8 +13,8 @@ use crate::plugins::registry::{
 };
 use crate::plugins::runtime::{execute_wasm_command, PluginInput, PluginOutput};
 use crate::plugins::security::{
-    evaluate_trust, verify_plugin_package, LockedPluginEntry, PluginLockfile, TrustStatus,
-    VerificationStatus,
+    evaluate_trust, parse_verifying_key_hex, verify_plugin_package, LockedPluginEntry,
+    PluginLockfile, TrustStatus, VerificationStatus,
 };
 
 /// Verified, immutable plugin execution payload safe to send to a background worker thread.
@@ -67,7 +67,7 @@ impl PluginManager {
         let lockfile_path = data_root.join("plugins.lock.json");
         let registries_path = data_root.join("registries.lock.json");
         let (lockfile, lock_warning) = PluginLockfile::load_with_warning(&lockfile_path);
-        let registry_store = RegistryStore::load(&registries_path);
+        let (registry_store, registry_warning) = RegistryStore::load_with_warning(&registries_path);
 
         let mut mgr = Self {
             plugins_dir,
@@ -81,6 +81,9 @@ impl PluginManager {
             safe_mode,
         };
         mgr.reload();
+        if let Some(warn) = registry_warning {
+            mgr.load_errors.insert(0, warn);
+        }
         if let Some(warn) = lock_warning {
             mgr.load_errors.insert(0, warn);
         }
@@ -107,8 +110,10 @@ impl PluginManager {
         if source.contains("://") && !source.starts_with("https://") {
             return Err("Remote registry URLs must use https://".to_owned());
         }
-        if pk.len() != 64 || hex::decode(&pk).is_err() {
-            return Err("Pinned registry Ed25519 public key must be 64 hex characters".to_owned());
+        if let Err(e) = parse_verifying_key_hex(&pk) {
+            return Err(format!(
+                "Pinned registry Ed25519 public key is invalid: {e}"
+            ));
         }
         if self
             .registry_store
@@ -405,13 +410,33 @@ impl PluginManager {
 
     /// Installs an already dual-key-verified registry bundle into `plugins_dir/<plugin_id>`.
     /// Never auto-approves: the installed plugin enters `PendingApproval` (or upgrade diff state).
+    /// Re-validates the manifest, WASM bounds, and Ed25519 signature defensively before writing.
     pub fn install_verified_bundle(
         &mut self,
         bundle: VerifiedRegistryBundle,
     ) -> Result<String, String> {
+        let parsed = PluginManifest::parse_and_validate(&bundle.manifest_raw)?;
+        if parsed.id != bundle.manifest.id || parsed.wasm != bundle.manifest.wasm {
+            return Err("Registry bundle manifest metadata does not match manifest_raw".to_owned());
+        }
+        if (bundle.wasm_bytes.len() as u64) > MAX_WASM_BYTES {
+            return Err(format!(
+                "Registry bundle WASM binary exceeds maximum size ({MAX_WASM_BYTES} bytes)"
+            ));
+        }
+        if !matches!(
+            verify_plugin_package(&parsed, &bundle.wasm_bytes),
+            VerificationStatus::VerifiedSigned { .. }
+        ) {
+            return Err(
+                "Refused to install registry bundle: Ed25519 signature verification failed"
+                    .to_owned(),
+            );
+        }
+
         ensure_private_dir(&self.plugins_dir)
             .map_err(|e| format!("Could not create plugins dir: {e}"))?;
-        let dest_dir = self.plugins_dir.join(&bundle.manifest.id);
+        let dest_dir = self.plugins_dir.join(&parsed.id);
         if dest_dir.parent() != Some(self.plugins_dir.as_path()) {
             return Err("Invalid plugin destination path".to_owned());
         }
@@ -427,10 +452,10 @@ impl PluginManager {
             bundle.manifest_raw.as_bytes(),
         )
         .map_err(|e| format!("Failed to write plugin.toml: {e}"))?;
-        atomic_write_private(&dest_dir.join(&bundle.manifest.wasm), &bundle.wasm_bytes)
-            .map_err(|e| format!("Failed to write {}: {e}", bundle.manifest.wasm))?;
+        atomic_write_private(&dest_dir.join(&parsed.wasm), &bundle.wasm_bytes)
+            .map_err(|e| format!("Failed to write {}: {e}", parsed.wasm))?;
 
-        let id = bundle.manifest.id;
+        let id = parsed.id;
         self.reload();
         Ok(id)
     }
@@ -696,6 +721,16 @@ export = "cmd_test"
             })
             .is_err());
 
+        // Off-curve 64-hex Ed25519 key must be rejected immediately on add.
+        assert!(mgr
+            .add_registry(ConfiguredRegistry {
+                name: "BadKey".to_owned(),
+                index_source: "https://example.com/bad-key-registry.json".to_owned(),
+                pinned_public_key: "ff".repeat(32),
+                last_sequence: 0,
+            })
+            .is_err());
+
         // Valid HTTPS registry succeeds once, then duplicate source is rejected.
         let valid = ConfiguredRegistry {
             name: "Official".to_owned(),
@@ -706,5 +741,44 @@ export = "cmd_test"
         mgr.add_registry(valid.clone()).unwrap();
         assert!(mgr.add_registry(valid).is_err());
         assert_eq!(mgr.registry_store.registries.len(), 1);
+    }
+
+    #[test]
+    fn install_verified_bundle_rejects_forged_or_unsigned_bundle_and_surfaces_corrupt_registry_lock(
+    ) {
+        let dir = tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(data_root.join("registries.lock.json"), b"{corrupt").unwrap();
+
+        let mut mgr = PluginManager::with_root(data_root, false);
+        assert!(
+            mgr.load_errors
+                .iter()
+                .any(|e| e.contains("registries.lock.json")),
+            "expected registries.lock.json warning in load_errors: {:?}",
+            mgr.load_errors
+        );
+
+        let raw = r#"
+id = "io.notepadrs.forged"
+name = "Forged"
+version = "0.1.0"
+wasm = "plugin.wasm"
+capabilities = ["document:read_active"]
+
+[[commands]]
+id = "run"
+title = "Run"
+export = "cmd_test"
+"#;
+        let manifest = PluginManifest::parse_and_validate(raw).unwrap();
+        let forged = VerifiedRegistryBundle {
+            manifest_raw: raw.to_owned(),
+            manifest,
+            wasm_bytes: sample_wasm(),
+        };
+        assert!(mgr.install_verified_bundle(forged).is_err());
+        assert!(mgr.plugins.is_empty());
     }
 }

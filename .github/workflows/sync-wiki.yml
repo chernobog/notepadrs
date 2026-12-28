@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sync-wiki
+  cancel-in-progress: false
+
 jobs:
   sync-wiki:
     name: Publish wiki/ pages to GitHub Wiki
@@ -17,7 +21,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Clone and update GitHub Wiki repository
         env:
           GH_TOKEN: ${{ github.token }}
@@ -25,9 +29,12 @@ jobs:
         run: |
           set -euo pipefail
           WIKI_DIR="$(mktemp -d)"
-          WIKI_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          trap 'rm -rf "${WIKI_DIR}"' EXIT
 
-          if ! git clone "$WIKI_URL" "$WIKI_DIR" 2>/dev/null; then
+          AUTH_B64="$(printf 'x-access-token:%s' "${GH_TOKEN}" | base64 | tr -d '\n')"
+          WIKI_URL="https://github.com/${GITHUB_REPOSITORY}.wiki.git"
+
+          if ! git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" clone "$WIKI_URL" "$WIKI_DIR" 2>/dev/null; then
             MSG="GitHub Wiki repository is not initialized yet. Visit https://github.com/${GITHUB_REPOSITORY}/wiki, click 'Create the first page' -> 'Save page' once, then run the 'Sync GitHub Wiki' workflow."
             if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
               echo "::error::${MSG}"
@@ -50,6 +57,6 @@ jobs:
             echo "Wiki is already up to date."
           else
             git commit -m "Sync wiki documentation from main (${GITHUB_SHA::7})"
-            git push origin HEAD
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" push origin HEAD
             echo "Successfully published wiki pages to https://github.com/${GITHUB_REPOSITORY}/wiki"
           fi

@@ -41,6 +41,9 @@ ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 ropey = "1.6"
 flate2 = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 

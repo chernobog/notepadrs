@@ -24,23 +24,23 @@ sequenceDiagram
     User->>Reg: Fetch registry.json (HTTPS, ≤ 2 MB)
     Note over User: Verify Registry Ed25519 signature vs pinned key<br/>Verify sequence ≥ last_sequence (anti-rollback)<br/>Verify now ≤ expires_at (anti-freeze, ≤ 90d window)
     User->>Host: Download plugin.toml & plugin.wasm (HTTPS, bounded)
-    Note over User: Verify Author Ed25519 signature (notepadrs-plugin-v2)<br/>Verify Author public key == registry entry's author_public_key<br/>Verify WASM SHA-256 == registry entry's wasm_sha256<br/>Verify manifest capabilities == registry entry's capabilities
+    Note over User: Verify Author Ed25519 signature (notepadrs-plugin-v3)<br/>Verify Author public key == registry entry's author_public_key<br/>Verify WASM SHA-256 == registry entry's wasm_sha256<br/>Verify manifest metadata & capabilities == registry entry
     User->>User: Install without auto-enabling<br/>(PendingApproval on new install, or side-by-side diff on update)
 ```
 
 ### Security Properties Enforced Automatically
 
 1. **Dual-Key Separation (Registry Key ≠ Author Key)**:
-   - The **Registry Key** signs `registry.json` (payload prefix `notepadrs-registry-v1`).
-   - Each **Author Key** signs their own `plugin.toml` + `plugin.wasm` (`notepadrs-plugin-v2`).
+   - The **Registry Key** signs `registry.json` (payload prefix `notepadrs-registry-v2`, covering every entry's identity, display metadata, URLs, SHA-256, author key, and capabilities).
+   - Each **Author Key** signs their own `plugin.toml` + `plugin.wasm` (`notepadrs-plugin-v3`).
    - Even if a registry server is compromised, an attacker **cannot** forge a malicious `.wasm` update or escalate a plugin's capabilities without also stealing that plugin author's private Ed25519 key.
 2. **Anti-Rollback (`sequence`)**:
    - Every registry update increments a monotonic integer `sequence`. NotepadRS records `last_sequence` in `registries.lock.json` and rejects any catalog with a lower sequence number (blocking downgrade attacks to old vulnerable versions).
 3. **Anti-Freeze (`expires_at_unix`)**:
    - Every signed catalog has an expiration timestamp (strictly capped at **≤ 90 days** from `issued_at_unix`). Expired catalogs are refused.
 4. **HTTPS-Only Remote Fetches & Safe Air-Gapped Local Feeds**:
-   - Remote URLs must use **`https://`** (plain `http://`, `ftp://`, `file://`, and other schemes are rejected, and HTTPS is enforced across redirects with a 20s timeout).
-   - For offline/air-gapped environments, a registry's **Index URL / Path** may also point to a local signed `registry.json` file whose entries reference safe relative paths (no leading `/` or `\`, no `..`, and no symlinks) resolved inside that registry's directory.
+   - Remote `https://` registries MUST reference **`https://`** artifact URLs only (local/relative paths, plain `http://`, `ftp://`, `file://`, and other schemes are rejected, and HTTPS is enforced across redirects with a 20s timeout).
+   - For offline/air-gapped environments, a registry's **Index URL / Path** may also point to a local signed `registry.json` file whose entries reference safe normal relative POSIX paths (no leading `/`, no `\`, no drive prefixes, no `.`/`..`, and no symlinks in any intermediate directory or target) resolved strictly inside that registry's directory.
    - All reads/downloads are strictly size-bounded (`registry.json` ≤ 2 MB, `plugin.toml` ≤ 128 KB, `plugin.wasm` ≤ 16 MB).
 5. **Mandatory Local Capability Review**:
    - Nothing executes automatically after downloading: a **new install** enters `PendingApproval` (**Approve & Enable**), while an **update** to an already-pinned plugin enters `BinaryChanged`, `SignerChanged`, or `CapabilityEscalation` with a **Side-by-Side Upgrade Diff** until you explicitly review and click **Re-Approve & Pin**.

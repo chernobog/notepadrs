@@ -22,8 +22,8 @@ jobs:
     name: Format Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -32,8 +32,8 @@ jobs:
     name: Dependency & License Audit (cargo-deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories bans sources licenses
 
@@ -41,12 +41,12 @@ jobs:
     name: Build, Sign & Test Starter WASM Plugins
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy on WASM plugin SDK & starter plugins
         run: |
           cargo clippy --manifest-path plugins/notepadrs-plugin-sdk/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
@@ -58,13 +58,17 @@ jobs:
         run: bash plugins/build_plugins.sh
       - name: Sign & verify starter plugins and sample registry
         run: |
+          set -euo pipefail
           TMP_KEY=$(mktemp /tmp/ci_plugin_XXXXXX.key)
           TMP_REG=$(mktemp /tmp/ci_registry_XXXXXX.json)
+          trap 'rm -f "${TMP_KEY}" "${TMP_REG}"' EXIT
           rm -f "$TMP_KEY"
-          PUB_KEY=$(cargo run --bin notepadrs-plugin-sign -- keygen "$TMP_KEY" | awk '/Public key:/ {print $3}')
+          cargo build --bin notepadrs-plugin-sign
+          SIGN_BIN="./target/debug/notepadrs-plugin-sign"
+          PUB_KEY=$("$SIGN_BIN" keygen "$TMP_KEY" | awk '/Public key:/ {print $3}')
           for p in text-tools json-base64-tools hash-uuid-tools markdown-csv-tools; do
-            cargo run --bin notepadrs-plugin-sign -- sign "plugins/dist/$p" "$TMP_KEY"
-            cargo run --bin notepadrs-plugin-sign -- verify "plugins/dist/$p"
+            "$SIGN_BIN" sign "plugins/dist/$p" "$TMP_KEY"
+            "$SIGN_BIN" verify "plugins/dist/$p"
           done
           NOW=$(date +%s)
           EXP=$((NOW + 86400))
@@ -79,9 +83,8 @@ jobs:
             "entries": []
           }
           EOF
-          cargo run --bin notepadrs-plugin-sign -- sign-registry "$TMP_REG" "$TMP_KEY"
-          cargo run --bin notepadrs-plugin-sign -- verify-registry "$TMP_REG" "$PUB_KEY"
-          rm -f "$TMP_KEY" "$TMP_REG"
+          "$SIGN_BIN" sign-registry "$TMP_REG" "$TMP_KEY"
+          "$SIGN_BIN" verify-registry "$TMP_REG" "$PUB_KEY"
       - name: Run starter WASM plugin end-to-end tests
         run: cargo test --test starter_plugins
 
@@ -93,11 +96,11 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Test

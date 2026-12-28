@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -13,7 +13,9 @@ use crate::plugins::manifest::{
     has_forbidden_control_or_bidi, is_valid_plugin_id, PluginCapability, PluginManifest,
     MAX_MANIFEST_BYTES, MAX_WASM_BYTES,
 };
-use crate::plugins::security::{verify_plugin_package, VerificationStatus};
+use crate::plugins::security::{
+    parse_verifying_key_hex, verify_plugin_package, VerificationStatus,
+};
 
 pub const REGISTRY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_REGISTRY_BYTES: u64 = 2 * 1024 * 1024;
@@ -83,14 +85,45 @@ pub struct RegistryStore {
 }
 
 impl RegistryStore {
-    pub fn load(path: &Path) -> Self {
-        if fs::symlink_metadata(path).is_err() {
-            return Self::default();
+    /// Loads `registries.lock.json`, surfacing a warning if the file exists but could not be
+    /// safely read or parsed (so anti-rollback pin loss is never silent).
+    pub fn load_with_warning(path: &Path) -> (Self, Option<String>) {
+        match fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not inspect registries.lock.json safely (failing closed): {e}"
+                    )),
+                );
+            }
         }
-        read_regular_file_bounded(path, MAX_REGISTRY_BYTES)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let bytes = match read_regular_file_bounded(path, MAX_REGISTRY_BYTES) {
+            Ok(b) => b,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "Could not read registries.lock.json safely (failing closed): {e}"
+                    )),
+                );
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(store) => (store, None),
+            Err(e) => (
+                Self::default(),
+                Some(format!(
+                    "Corrupt registries.lock.json (failing closed; anti-rollback pins unavailable): {e}"
+                )),
+            ),
+        }
+    }
+
+    pub fn load(path: &Path) -> Self {
+        Self::load_with_warning(path).0
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -115,15 +148,20 @@ pub fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Domain-separated canonical payload signed by the registry operator's Ed25519 key.
+/// Domain-separated canonical payload signed by the registry operator's Ed25519 key (`notepadrs-registry-v2`).
+///
+/// Binds registry headers plus every entry's identity, display metadata (`name`, `author`,
+/// `description`), artifact URLs, expected WASM SHA-256, author public key, capabilities,
+/// and `source_repo`.
 pub fn canonical_registry_payload(index: &SignedRegistryIndex) -> Vec<u8> {
     let mut sorted_entries = index.entries.clone();
     sorted_entries.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.version.cmp(&b.version)));
 
     let mut body = format!(
-        "notepadrs-registry-v1\nschema={}\nregistry_id={}\nname={}\nsequence={}\nissued_at={}\nexpires_at={}\n",
+        "notepadrs-registry-v2\nschema={}\nregistry_id={}\nname={}:{}\nsequence={}\nissued_at={}\nexpires_at={}\n",
         index.schema_version,
         index.registry_id,
+        index.name.len(),
         index.name,
         index.sequence,
         index.issued_at_unix,
@@ -133,10 +171,15 @@ pub fn canonical_registry_payload(index: &SignedRegistryIndex) -> Vec<u8> {
     for e in &sorted_entries {
         let caps: Vec<&str> = e.capabilities.iter().map(|c| c.as_str()).collect();
         body.push_str(&format!(
-            "entry\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "entry\t{}\t{}\t{}:{}\t{}:{}\t{}:{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             e.id,
             e.version,
+            e.name.len(),
             e.name,
+            e.author.len(),
+            e.author,
+            e.description.len(),
+            e.description,
             e.manifest_url,
             e.wasm_url,
             e.wasm_sha256.to_ascii_lowercase(),
@@ -220,13 +263,8 @@ pub fn verify_registry_index(
         .as_deref()
         .ok_or_else(|| "Registry index is missing registry_signature".to_owned())?;
 
-    let pk_bytes =
-        hex::decode(&expected_pk).map_err(|e| format!("Invalid pinned public key hex: {e}"))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| "Pinned public key must be 32 bytes (64 hex chars)".to_owned())?;
-    let vk = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|e| format!("Invalid Ed25519 pinned public key: {e}"))?;
+    let vk = parse_verifying_key_hex(&expected_pk)
+        .map_err(|e| format!("Invalid pinned registry public key: {e}"))?;
 
     let sig_bytes =
         hex::decode(sig_hex.trim()).map_err(|e| format!("Invalid registry signature hex: {e}"))?;
@@ -302,7 +340,7 @@ fn validate_registry_structure(index: &SignedRegistryIndex) -> Result<(), String
         if e.wasm_sha256.len() != 64 || hex::decode(&e.wasm_sha256).is_err() {
             return Err(format!("Entry `{}` has invalid wasm_sha256", e.id));
         }
-        if e.author_public_key.len() != 64 || hex::decode(&e.author_public_key).is_err() {
+        if parse_verifying_key_hex(&e.author_public_key).is_err() {
             return Err(format!("Entry `{}` has invalid author_public_key", e.id));
         }
         if let Some(ref repo) = e.source_repo {
@@ -323,8 +361,9 @@ fn validate_registry_structure(index: &SignedRegistryIndex) -> Result<(), String
     Ok(())
 }
 
-/// Validates that an artifact locator is either an `https://` URL or a safe relative path
-/// (never plain `http://`, never `..`, never absolute local paths).
+/// Validates that an artifact locator is either an `https://` URL or a strictly normal
+/// relative POSIX path (never plain `http://`, never `..`/`.`, never absolute paths,
+/// backslashes, or Windows drive prefixes like `C:...`).
 pub fn validate_artifact_locator(loc: &str) -> Result<(), String> {
     if loc.is_empty() || loc.len() > 1024 || has_forbidden_control_or_bidi(loc) {
         return Err("Invalid artifact locator".to_owned());
@@ -337,12 +376,41 @@ pub fn validate_artifact_locator(loc: &str) -> Result<(), String> {
             "Refused insecure/unsupported URL scheme in `{loc}`: only https:// is allowed"
         ));
     }
-    if loc.starts_with('/') || loc.starts_with('\\') || loc.contains("..") {
+    if loc.starts_with('/')
+        || loc.contains('\\')
+        || loc.contains(':')
+        || loc
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return Err(format!(
-            "Invalid relative artifact path `{loc}`: traversal or absolute paths are forbidden"
+            "Invalid relative artifact path `{loc}`: absolute paths, drive prefixes, backslashes, and traversal are forbidden"
         ));
     }
+    let mut has_component = false;
+    for comp in Path::new(loc).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(format!(
+                "Invalid relative artifact path `{loc}`: only normal relative segments are allowed"
+            ));
+        }
+        has_component = true;
+    }
+    if !has_component {
+        return Err("Invalid empty relative artifact path".to_owned());
+    }
     Ok(())
+}
+
+/// Distinguishes where artifact locators are permitted to resolve.
+#[derive(Debug, Clone, Copy)]
+enum ArtifactOrigin<'a> {
+    /// Remote `https://` registry: every plugin artifact MUST be fetched over `https://`.
+    RemoteHttpsOnly,
+    /// User-configured registry index source itself (allows `https://` or an explicit local file).
+    IndexSource,
+    /// Local directory registry: allows `https://` or a strictly contained relative path without symlinks.
+    LocalBaseDir(&'a Path),
 }
 
 /// Fetches and cryptographically verifies a signed registry index from an `https://` URL
@@ -351,7 +419,11 @@ pub fn fetch_verified_registry_index(
     reg: &ConfiguredRegistry,
     now_unix: u64,
 ) -> Result<SignedRegistryIndex, String> {
-    let bytes = fetch_source_bytes(&reg.index_source, None, MAX_REGISTRY_BYTES)?;
+    let bytes = fetch_source_bytes(
+        &reg.index_source,
+        ArtifactOrigin::IndexSource,
+        MAX_REGISTRY_BYTES,
+    )?;
     let index: SignedRegistryIndex =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid registry JSON: {e}"))?;
     verify_registry_index(&index, &reg.pinned_public_key, reg.last_sequence, now_unix)?;
@@ -359,24 +431,32 @@ pub fn fetch_verified_registry_index(
 }
 
 /// Downloads a plugin's `plugin.toml` and `.wasm` from a verified registry entry and performs
-/// dual-key verification (registry pinning + author Ed25519 signature + exact capability match)
-/// strictly in memory before anything is written to disk.
+/// dual-key verification (registry pinning + author Ed25519 signature + exact metadata & capability
+/// match) strictly in memory before anything is written to disk.
 pub fn fetch_and_verify_registry_plugin(
     registry_index_source: &str,
     entry: &RegistryPluginEntry,
 ) -> Result<VerifiedRegistryBundle, String> {
-    let base_dir = if !registry_index_source.contains("://") {
-        Path::new(registry_index_source).parent()
+    let origin = if registry_index_source.starts_with("https://") {
+        ArtifactOrigin::RemoteHttpsOnly
+    } else if registry_index_source.contains("://") {
+        return Err(format!(
+            "Refused non-HTTPS registry index source `{registry_index_source}`"
+        ));
     } else {
-        None
+        let base = Path::new(registry_index_source)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ArtifactOrigin::LocalBaseDir(base)
     };
 
-    let manifest_bytes = fetch_source_bytes(&entry.manifest_url, base_dir, MAX_MANIFEST_BYTES)?;
+    let manifest_bytes = fetch_source_bytes(&entry.manifest_url, origin, MAX_MANIFEST_BYTES)?;
     let manifest_raw = String::from_utf8(manifest_bytes)
         .map_err(|_| "Downloaded plugin.toml is not valid UTF-8".to_owned())?;
     let manifest = PluginManifest::parse_and_validate(&manifest_raw)?;
 
-    // Cross-check manifest identity & declared capabilities against the signed registry listing.
+    // Cross-check manifest identity, display metadata, & declared capabilities against the signed registry listing.
     if manifest.id != entry.id {
         return Err(format!(
             "Manifest id mismatch: registry listed `{}`, downloaded `{}`",
@@ -389,6 +469,15 @@ pub fn fetch_and_verify_registry_plugin(
             entry.version, manifest.version
         ));
     }
+    if manifest.name != entry.name
+        || manifest.author != entry.author
+        || manifest.description != entry.description
+    {
+        return Err(
+            "Display metadata mismatch (name/author/description) between registry index and downloaded plugin.toml (blocked)"
+                .to_owned(),
+        );
+    }
     if manifest.capabilities != entry.capabilities {
         return Err(
             "Capability mismatch between registry index and downloaded plugin.toml (blocked)"
@@ -396,7 +485,7 @@ pub fn fetch_and_verify_registry_plugin(
         );
     }
 
-    let wasm_bytes = fetch_source_bytes(&entry.wasm_url, base_dir, MAX_WASM_BYTES)?;
+    let wasm_bytes = fetch_source_bytes(&entry.wasm_url, origin, MAX_WASM_BYTES)?;
 
     match verify_plugin_package(&manifest, &wasm_bytes) {
         VerificationStatus::VerifiedSigned { sha256, public_key } => {
@@ -423,9 +512,49 @@ pub fn fetch_and_verify_registry_plugin(
     }
 }
 
+/// Resolves a relative artifact path strictly within `base`, rejecting symlinks in EVERY
+/// intermediate directory component as well as canonical escapes outside `base`.
+fn resolve_safe_relative_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    validate_artifact_locator(rel)?;
+    if rel.starts_with("https://") {
+        return Err("Expected relative path, got URL".to_owned());
+    }
+    let canon_base = fs::canonicalize(base)
+        .map_err(|e| format!("Failed to resolve local registry base directory: {e}"))?;
+
+    let mut cur = base.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("Failed to inspect `{}`: {e}", cur.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refused symlink component `{}` inside local registry path",
+                        cur.display()
+                    ));
+                }
+            }
+            _ => {
+                return Err(format!("Rejected unsafe relative path `{rel}`"));
+            }
+        }
+    }
+
+    let canon_target = fs::canonicalize(&cur)
+        .map_err(|e| format!("Failed to canonicalize `{}`: {e}", cur.display()))?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(format!(
+            "Refused local registry path `{rel}` escaping base directory"
+        ));
+    }
+    Ok(cur)
+}
+
 fn fetch_source_bytes(
     source: &str,
-    local_base_dir: Option<&Path>,
+    origin: ArtifactOrigin<'_>,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     if source.starts_with("https://") {
@@ -436,13 +565,14 @@ fn fetch_source_bytes(
             "Refused non-HTTPS URL `{source}` (only https:// is permitted)"
         ));
     }
-    let path = if let Some(base) = local_base_dir {
-        if source.starts_with('/') || source.starts_with('\\') || source.contains("..") {
-            return Err(format!("Rejected unsafe relative path `{source}`"));
+    let path = match origin {
+        ArtifactOrigin::RemoteHttpsOnly => {
+            return Err(format!(
+                "Refused local/relative artifact locator `{source}` from remote HTTPS registry (only https:// URLs are allowed)"
+            ));
         }
-        base.join(source)
-    } else {
-        Path::new(source).to_path_buf()
+        ArtifactOrigin::IndexSource => Path::new(source).to_path_buf(),
+        ArtifactOrigin::LocalBaseDir(base) => resolve_safe_relative_path(base, source)?,
     };
     read_regular_file_bounded(&path, max_bytes)
         .map_err(|e| format!("Failed to read `{}`: {e}", path.display()))
@@ -622,8 +752,94 @@ mod tests {
             Some("https://example.com/repo\nentry\tinjected".to_owned());
         assert!(sign_registry_index(&mut bad_repo, &registry.secret_key_hex).is_err());
 
-        let mut http_repo = verified_idx;
+        let mut http_repo = verified_idx.clone();
         http_repo.entries[0].source_repo = Some("http://insecure.example/repo".to_owned());
         assert!(sign_registry_index(&mut http_repo, &registry.secret_key_hex).is_err());
+
+        // 9. Mutating entry author or description breaks Ed25519 signature (notepadrs-registry-v2).
+        let mut tampered_author = verified_idx.clone();
+        tampered_author.entries[0].author = "Impersonated Maintainer".to_owned();
+        assert!(verify_registry_index(&tampered_author, &reg_pk, 5, now).is_err());
+
+        let mut tampered_desc = verified_idx.clone();
+        tampered_desc.entries[0].description = "Spoofed benign description".to_owned();
+        assert!(verify_registry_index(&tampered_desc, &reg_pk, 5, now).is_err());
+
+        // 10. Remote https:// registry MUST refuse local/relative artifact paths!
+        let remote_err = fetch_and_verify_registry_plugin(
+            "https://registry.example.com/registry.json",
+            &verified_idx.entries[0],
+        )
+        .unwrap_err();
+        assert!(
+            remote_err.contains("only https:// URLs are allowed"),
+            "unexpected error: {remote_err}"
+        );
+
+        // 11. Windows drive-prefix, backslashes, empty segments, and dot segments rejected!
+        for bad in [
+            r"C:\Users\victim\plugin.toml",
+            "C:plugin.toml",
+            r"pkg\plugin.toml",
+            "/etc/passwd",
+            "./pkg/plugin.toml",
+            "pkg//plugin.toml",
+            "pkg/../other/plugin.toml",
+            "pkg/",
+        ] {
+            assert!(
+                validate_artifact_locator(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_store_load_with_warning_reports_corruption() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("registries.lock.json");
+
+        // Missing file -> default with no warning.
+        let (store, warn) = RegistryStore::load_with_warning(&path);
+        assert!(store.registries.is_empty());
+        assert!(warn.is_none());
+
+        // Corrupt JSON -> default WITH explicit warning.
+        fs::write(&path, b"{not-valid-json").unwrap();
+        let (store, warn) = RegistryStore::load_with_warning(&path);
+        assert!(store.registries.is_empty());
+        assert!(warn.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_registry_rejects_intermediate_directory_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let author = generate_keypair().unwrap();
+        let registry = generate_keypair().unwrap();
+
+        let (index_path, _reg_pk, index) = build_signed_fixture(
+            dir.path(),
+            &author.secret_key_hex,
+            &registry.secret_key_hex,
+            1,
+            1_700_500_000,
+        );
+
+        // Move `pkg/` outside the registry directory and replace it with a symlink.
+        let outside_pkg = outside.path().join("pkg");
+        fs::rename(dir.path().join("pkg"), &outside_pkg).unwrap();
+        symlink(&outside_pkg, dir.path().join("pkg")).unwrap();
+
+        let err =
+            fetch_and_verify_registry_plugin(&index_path.display().to_string(), &index.entries[0])
+                .unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "expected symlink rejection, got: {err}"
+        );
     }
 }

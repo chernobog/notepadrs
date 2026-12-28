@@ -510,7 +510,7 @@ pub fn replace_in_files_with_progress(
         let Ok(bytes) = read_regular_file_bounded(path, opts.max_file_size_bytes) else {
             continue;
         };
-        if is_likely_binary(&bytes) {
+        if is_likely_binary_full(&bytes) {
             continue;
         }
 
@@ -623,13 +623,22 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Checks if a buffer appears to be binary (contains NUL bytes outside UTF-16 BOM files).
+/// Checks if a buffer appears to be binary (contains NUL bytes in its first 8 KB, outside UTF-16 BOM files).
 fn is_likely_binary(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         return false;
     }
     let check_len = bytes.len().min(8192);
     bytes[..check_len].contains(&0)
+}
+
+/// Full-buffer binary check used before destructive Replace in Files writes so hybrid files
+/// with >8 KB ASCII headers followed by binary data are never corrupted.
+fn is_likely_binary_full(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    bytes.contains(&0)
 }
 
 /// Finds the next or previous match index relative to `cursor_char` using O(log N) binary search.
@@ -1008,5 +1017,28 @@ mod tests {
         assert_eq!(rep.files_modified, 0);
         assert_eq!(fs::read_to_string(&f1).unwrap(), "needle one\n");
         assert_eq!(fs::read_to_string(&f2).unwrap(), "needle two\n");
+    }
+
+    #[test]
+    fn replace_in_files_skips_hybrid_binary_files_with_nul_after_8kb() {
+        let dir = tempdir().unwrap();
+        let hybrid = dir.path().join("hybrid.dat");
+        let mut content = b"needle ".repeat(1500); // > 8 KB ASCII header containing "needle"
+        content.extend_from_slice(&[0x00, 0x01, 0x02, 0x03]);
+        fs::write(&hybrid, &content).unwrap();
+
+        let opts = FindInFilesOptions {
+            search: SearchOptions {
+                query: "needle".to_owned(),
+                replace_with: "REPLACED".to_owned(),
+                ..Default::default()
+            },
+            directory: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+
+        let rep = replace_in_files(&opts, false);
+        assert_eq!(rep.files_modified, 0);
+        assert_eq!(fs::read(&hybrid).unwrap(), content);
     }
 }
