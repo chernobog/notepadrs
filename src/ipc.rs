@@ -470,10 +470,10 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    fn connect_test_client(data_dir: &Path, lock: &InstanceLock) -> Box<dyn ReadWriteShutdown> {
+    fn connect_test_client(_data_dir: &Path, lock: &InstanceLock) -> Box<dyn ReadWriteShutdown> {
         #[cfg(unix)]
         if lock.unix_socket.as_deref() == Some(INSTANCE_SOCK_FILE) {
-            let s = UnixStream::connect(data_dir.join(INSTANCE_SOCK_FILE)).unwrap();
+            let s = UnixStream::connect(_data_dir.join(INSTANCE_SOCK_FILE)).unwrap();
             return Box::new(s);
         }
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), lock.port);
