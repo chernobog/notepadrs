@@ -318,13 +318,13 @@ fn build_entries(query: &str, plugin_manager: &PluginManager) -> Vec<PaletteEntr
         ),
         (
             "View",
-            "Theme: Pure Black (OLED)",
+            "Theme: Midnight Oblivion",
             "",
             MenuAction::SetTheme(crate::session::AppTheme::PureBlack),
         ),
         (
             "View",
-            "Theme: Dark Blue Abyss",
+            "Theme: Abyssal Bliss",
             "",
             MenuAction::SetTheme(crate::session::AppTheme::AbyssBlue),
         ),

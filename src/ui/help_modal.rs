@@ -135,7 +135,7 @@ fn render_features_tab(palette: &ThemePalette, ui: &mut Ui) {
     render_feature_card(
         "Themes & Scalable UI",
         "View -> Theme / UI Scale",
-        "Switch between Light, Dark, Pure Black (OLED), and Dark Blue Abyss themes at any time. Adjust UI Scale (75%–200%) to scale menus, tabs, panels, and dialogs globally, independently from Editor Font Size (Ctrl++ / Ctrl+-).",
+        "Switch between Light, Dark, Midnight Oblivion, and Abyssal Bliss themes at any time. Adjust UI Scale (75%–200%) to scale menus, tabs, panels, and dialogs globally, independently from Editor Font Size (Ctrl++ / Ctrl+-).",
         palette,
         ui,
     );

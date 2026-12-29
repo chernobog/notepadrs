@@ -54,8 +54,8 @@ impl AppTheme {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
-            Self::PureBlack => "Pure Black (OLED)",
-            Self::AbyssBlue => "Dark Blue Abyss",
+            Self::PureBlack => "Midnight Oblivion",
+            Self::AbyssBlue => "Abyssal Bliss",
         }
     }
 
@@ -63,8 +63,8 @@ impl AppTheme {
         match self {
             Self::Light => "Light",
             Self::Dark => "Dark",
-            Self::PureBlack => "Pure Black",
-            Self::AbyssBlue => "Abyss Blue",
+            Self::PureBlack => "Midnight Oblivion",
+            Self::AbyssBlue => "Abyssal Bliss",
         }
     }
 

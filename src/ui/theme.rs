@@ -227,7 +227,7 @@ mod tests {
         assert!(black.dark_mode);
         assert!(abyss.dark_mode);
 
-        // Pure Black uses true #000000 OLED backgrounds.
+        // Midnight Oblivion uses true #000000 OLED backgrounds.
         assert_eq!(black.panel_fill, Color32::BLACK);
         assert_eq!(black.extreme_bg_color, Color32::BLACK);
         assert_eq!(
@@ -235,7 +235,7 @@ mod tests {
             Color32::BLACK
         );
 
-        // Dark Blue Abyss uses deep navy blue tones (blue channel strictly dominant).
+        // Abyssal Bliss uses deep navy blue tones (blue channel strictly dominant).
         assert!(abyss.panel_fill.b() > abyss.panel_fill.r() * 3);
         assert!(abyss.extreme_bg_color.b() > abyss.extreme_bg_color.r() * 3);
         let abyss_pal = ThemePalette::for_theme(AppTheme::AbyssBlue);
