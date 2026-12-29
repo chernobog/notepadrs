@@ -75,7 +75,7 @@ pub fn show_sidebar(
     state: &mut SidebarState,
     documents: &[Document],
     active_tab: usize,
-    dark_mode: bool,
+    palette: &crate::ui::theme::ThemePalette,
     ui: &mut Ui,
 ) -> Option<SidebarAction> {
     let mut action = None;
@@ -85,29 +85,40 @@ pub fn show_sidebar(
         .and_then(|d| d.canonical_path.as_deref().or(d.path.as_deref()));
 
     let dirty_dot = Color32::from_rgb(228, 92, 82);
-    let active_highlight = if dark_mode {
-        Color32::from_rgb(92, 184, 116)
-    } else {
-        Color32::from_rgb(35, 125, 72)
-    };
+    let active_highlight = palette.accent;
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 5.0;
 
-        // Top toolbar
+        // Top toolbar with inline `?` cue explaining Notes Explorer
         ui.horizontal(|ui| {
             ui.label(RichText::new("Notes Explorer").strong().size(13.0));
+            ui.label(
+                RichText::new("ⓘ")
+                    .size(12.0)
+                    .color(ui.visuals().weak_text_color()),
+            )
+            .on_hover_text(
+                "Notes Explorer (Ctrl+B)\n\n\
+                 • Open Notes: All active tabs and unsaved scratchpads (auto-backed up across sessions).\n\
+                 • Workspace Folder: Browse a folder of notes or code files on disk, filter by filename, or click '+ Note' to create a new file there.",
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("↻")
-                    .on_hover_text("Refresh Folder")
+                    .on_hover_text("Rescan the workspace folder on disk for new or renamed files")
                     .clicked()
                 {
                     action = Some(SidebarAction::Refresh);
                 }
+                let new_note_tip = if state.root_dir.is_some() {
+                    "Create a new note file inside the open workspace folder (defaults to .md)"
+                } else {
+                    "Create a new unsaved scratchpad tab (open a folder below to save notes on disk)"
+                };
                 if ui
                     .small_button("+ Note")
-                    .on_hover_text("Create a new note")
+                    .on_hover_text(new_note_tip)
                     .clicked()
                 {
                     if state.root_dir.is_some() {
@@ -125,11 +136,15 @@ pub fn show_sidebar(
         if state.creating_note {
             if let Some(root) = state.root_dir.clone() {
                 ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut state.new_note_name)
-                            .hint_text("note-name.md")
-                            .desired_width(ui.available_width() - 48.0),
-                    );
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut state.new_note_name)
+                                .hint_text("note-name.md")
+                                .desired_width(ui.available_width() - 48.0),
+                        )
+                        .on_hover_text(
+                            "Enter a filename (extension defaults to .md) and press Enter",
+                        );
                     if state.focus_new_note {
                         edit.request_focus();
                         state.focus_new_note = false;
@@ -161,7 +176,8 @@ pub fn show_sidebar(
             egui::TextEdit::singleline(&mut state.filter)
                 .hint_text("Filter notes & files...")
                 .desired_width(f32::INFINITY),
-        );
+        )
+        .on_hover_text("Filter both Open Notes and Workspace Folder items by filename");
 
         ui.separator();
 
@@ -172,7 +188,7 @@ pub fn show_sidebar(
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // 1. Open Tabs / Scratchpads section
-                egui::CollapsingHeader::new(
+                let open_header = egui::CollapsingHeader::new(
                     RichText::new(format!("Open Notes ({})", documents.len()))
                         .strong()
                         .size(12.0),
@@ -190,7 +206,8 @@ pub fn show_sidebar(
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             if doc.is_dirty {
-                                ui.label(RichText::new("●").size(9.0).color(dirty_dot));
+                                ui.label(RichText::new("●").size(9.0).color(dirty_dot))
+                                    .on_hover_text("Unsaved changes");
                             } else {
                                 ui.add_space(10.0);
                             }
@@ -199,12 +216,27 @@ pub fn show_sidebar(
                             } else {
                                 RichText::new(&doc.title)
                             };
-                            if ui.selectable_label(is_active, label).clicked() {
+                            let tip = doc
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| {
+                                    "Unsaved scratchpad (auto-backed up between sessions)"
+                                        .to_owned()
+                                });
+                            if ui
+                                .selectable_label(is_active, label)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
                                 action = Some(SidebarAction::SelectTab(idx));
                             }
                         });
                     }
                 });
+                open_header.header_response.on_hover_text(
+                    "Open tabs and auto-backed-up scratchpads. Click any item to switch to it.",
+                );
 
                 ui.add_space(6.0);
 
@@ -216,44 +248,68 @@ pub fn show_sidebar(
                     .map(|n| format!("Folder: {}", n.to_string_lossy()))
                     .unwrap_or_else(|| "Workspace Folder".to_owned());
 
-                egui::CollapsingHeader::new(RichText::new(folder_header).strong().size(12.0))
-                    .id_salt("sidebar_folder_tree")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        if state.root_dir.is_none() {
+                let folder_resp = egui::CollapsingHeader::new(
+                    RichText::new(folder_header).strong().size(12.0),
+                )
+                .id_salt("sidebar_folder_tree")
+                .default_open(true)
+                .show(ui, |ui| {
+                    if state.root_dir.is_none() {
+                        egui::Frame::new()
+                            .fill(palette.card_bg)
+                            .stroke(egui::Stroke::new(1.0, palette.card_border))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("No folder open yet")
+                                        .strong()
+                                        .size(11.5),
+                                );
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(
+                                        "Pick a local notes or project folder to browse files in a tree, filter by name, and create new notes directly on disk.",
+                                    )
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_space(6.0);
+                                if ui.button("Open Folder...").clicked() {
+                                    action = Some(SidebarAction::OpenFolderDialog);
+                                }
+                            });
+                    } else {
+                        if ui
+                            .small_button("Change Folder...")
+                            .on_hover_text("Choose a different root folder for Notes Explorer")
+                            .clicked()
+                        {
+                            action = Some(SidebarAction::OpenFolderDialog);
+                        }
+                        ui.add_space(4.0);
+                        if state.tree.is_empty() {
                             ui.label(
-                                RichText::new("Open a folder to browse and organize notes.")
+                                RichText::new("(Empty folder — click '+ Note' above to add a file)")
+                                    .italics()
                                     .size(11.5)
                                     .color(ui.visuals().weak_text_color()),
                             );
-                            ui.add_space(4.0);
-                            if ui.button("Open Folder...").clicked() {
-                                action = Some(SidebarAction::OpenFolderDialog);
-                            }
                         } else {
-                            if ui.small_button("Change Folder...").clicked() {
-                                action = Some(SidebarAction::OpenFolderDialog);
-                            }
-                            ui.add_space(4.0);
-                            if state.tree.is_empty() {
-                                ui.label(
-                                    RichText::new("(Empty folder)")
-                                        .italics()
-                                        .size(11.5)
-                                        .color(ui.visuals().weak_text_color()),
-                                );
-                            } else {
-                                render_tree_nodes(
-                                    &state.tree,
-                                    &filter_lower,
-                                    active_file_path,
-                                    active_highlight,
-                                    ui,
-                                    &mut action,
-                                );
-                            }
+                            render_tree_nodes(
+                                &state.tree,
+                                &filter_lower,
+                                active_file_path,
+                                active_highlight,
+                                ui,
+                                &mut action,
+                            );
                         }
-                    });
+                    }
+                });
+                folder_resp.header_response.on_hover_text(
+                    "Browse files in a folder on disk. Click a file to open it in a tab.",
+                );
             });
     });
 

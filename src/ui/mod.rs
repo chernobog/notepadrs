@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod diff_view;
 pub mod editor;
 pub mod find_bar;
+pub mod help_modal;
 pub mod large_file_view;
 pub mod markdown_preview;
 pub mod menu_bar;
@@ -13,6 +14,7 @@ pub mod search_results;
 pub mod sidebar;
 pub mod status_bar;
 pub mod tab_bar;
+pub mod theme;
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs;
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use egui::{Color32, Key, Modifiers, RichText, ViewportCommand};
+use egui::{Key, Modifiers, RichText, ViewportCommand};
 
 use crate::document::{
     char_to_byte_index, line_comment_prefix, line_to_char_index, move_lines_down, move_lines_up,
@@ -41,7 +43,9 @@ use crate::search::{
     BulkReplaceReport, FileSearchHit, FindInFilesOptions, MultiSearchReport, SearchProgress,
     SearchTarget,
 };
-use crate::session::{AppSettings, SessionStore};
+use crate::session::{
+    AppSettings, AppTheme, SessionStore, DEFAULT_UI_SCALE, MAX_UI_SCALE, MIN_UI_SCALE,
+};
 use crate::syntax::SyntaxHighlighter;
 
 use command_palette::{show_command_palette, CommandPaletteState};
@@ -49,6 +53,7 @@ use diagnostics::{show_diagnostics_panel, DiagnosticsAction, DiagnosticsPanelSta
 use diff_view::{show_diff_view, DiffViewState};
 use editor::{editor_widget_id, show_editor};
 use find_bar::{show_find_bar, FindAction, FindPanelState};
+use help_modal::{show_help_modal, HelpModalState, HelpTab};
 use large_file_view::{should_use_large_file_view, show_large_file_view};
 use markdown_preview::{
     show_markdown_preview, toggle_markdown_task_checkbox, MarkdownPreviewAction,
@@ -65,6 +70,7 @@ use search_results::{
 use sidebar::{show_sidebar, SidebarAction, SidebarState};
 use status_bar::{show_status_bar, StatusAction};
 use tab_bar::{show_tab_bar, TabAction, TabDragState};
+use theme::{build_egui_visuals, ThemePalette};
 
 const MIN_FONT_SIZE: f32 = 9.0;
 const MAX_FONT_SIZE: f32 = 36.0;
@@ -131,6 +137,7 @@ pub struct NotepadRsApp {
     pub tab_drag: TabDragState,
     pub plugin_manager: PluginManager,
     pub plugin_manager_ui: PluginManagerUiState,
+    pub help_modal: HelpModalState,
 
     bg_tx: mpsc::Sender<BgTaskResult>,
     bg_rx: mpsc::Receiver<BgTaskResult>,
@@ -152,7 +159,8 @@ pub struct NotepadRsApp {
     close_confirm_tab: Option<usize>,
     status_notice: Option<(String, Instant)>,
     last_window_title: String,
-    applied_dark_mode: Option<bool>,
+    applied_theme: Option<AppTheme>,
+    applied_ui_scale_bits: Option<u32>,
 }
 
 impl NotepadRsApp {
@@ -226,6 +234,7 @@ impl NotepadRsApp {
             tab_drag: TabDragState::default(),
             plugin_manager,
             plugin_manager_ui: PluginManagerUiState::default(),
+            help_modal: HelpModalState::default(),
             bg_tx,
             bg_rx,
             ipc_server: None,
@@ -246,7 +255,8 @@ impl NotepadRsApp {
             close_confirm_tab: None,
             status_notice: None,
             last_window_title: String::new(),
-            applied_dark_mode: None,
+            applied_theme: None,
+            applied_ui_scale_bits: None,
         };
 
         for path in initial_files {
@@ -1701,6 +1711,24 @@ impl NotepadRsApp {
         self.mark_session_dirty();
     }
 
+    fn set_ui_scale(&mut self, scale: f32) {
+        let clamped = if scale.is_finite() {
+            (scale * 20.0).round() / 20.0
+        } else {
+            DEFAULT_UI_SCALE
+        }
+        .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        self.settings.ui_scale = clamped;
+        let pct = (clamped * 100.0).round() as u32;
+        self.set_notice(format!("UI Scale: {pct}%"));
+        self.mark_session_dirty();
+    }
+
+    fn adjust_ui_scale(&mut self, delta: f32) {
+        let next = self.settings.effective_ui_scale() + delta;
+        self.set_ui_scale(next);
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let mut actions: Vec<MenuAction> = Vec::new();
         let mut cycle_next_tab = false;
@@ -1726,6 +1754,9 @@ impl NotepadRsApp {
             let cmd = Modifiers::COMMAND;
             let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
+            if i.consume_key(Modifiers::NONE, Key::F1) {
+                actions.push(MenuAction::OpenHelp(HelpTab::Features));
+            }
             if i.consume_key(cmd, Key::N) {
                 actions.push(MenuAction::NewTab);
             }
@@ -1799,13 +1830,19 @@ impl NotepadRsApp {
             if i.consume_key(Modifiers::ALT, Key::Z) {
                 actions.push(MenuAction::ToggleWordWrap);
             }
-            if i.consume_key(cmd, Key::Plus) || i.consume_key(cmd, Key::Equals) {
+            if i.consume_key(cmd_shift, Key::Plus) || i.consume_key(cmd_shift, Key::Equals) {
+                actions.push(MenuAction::UiScaleUp);
+            } else if i.consume_key(cmd, Key::Plus) || i.consume_key(cmd, Key::Equals) {
                 actions.push(MenuAction::ZoomIn);
             }
-            if i.consume_key(cmd, Key::Minus) {
+            if i.consume_key(cmd_shift, Key::Minus) {
+                actions.push(MenuAction::UiScaleDown);
+            } else if i.consume_key(cmd, Key::Minus) {
                 actions.push(MenuAction::ZoomOut);
             }
-            if i.consume_key(cmd, Key::Num0) {
+            if i.consume_key(cmd_shift, Key::Num0) {
+                actions.push(MenuAction::UiScaleReset);
+            } else if i.consume_key(cmd, Key::Num0) {
                 actions.push(MenuAction::ResetZoom);
             }
             if i.consume_key(cmd_shift, Key::Tab) {
@@ -1835,6 +1872,8 @@ impl NotepadRsApp {
                 self.command_palette.open = false;
             } else if self.quick_switcher.open {
                 self.quick_switcher.open = false;
+            } else if self.help_modal.open {
+                self.help_modal.open = false;
             } else if self.preferences_open {
                 self.preferences_open = false;
             } else if self.plugin_manager_ui.open {
@@ -1978,10 +2017,21 @@ impl NotepadRsApp {
                 self.settings.show_whitespace = !self.settings.show_whitespace;
                 self.mark_session_dirty();
             }
-            MenuAction::ToggleDarkMode => {
-                self.settings.dark_mode = !self.settings.dark_mode;
+            MenuAction::SetTheme(theme) => {
+                self.settings.set_theme(theme);
+                self.set_notice(format!("Theme: {}", theme.label()));
                 self.mark_session_dirty();
             }
+            MenuAction::CycleTheme => {
+                let next = self.settings.resolved_theme().next();
+                self.settings.set_theme(next);
+                self.set_notice(format!("Theme: {}", next.label()));
+                self.mark_session_dirty();
+            }
+            MenuAction::UiScaleUp => self.adjust_ui_scale(0.10),
+            MenuAction::UiScaleDown => self.adjust_ui_scale(-0.10),
+            MenuAction::UiScaleReset => self.set_ui_scale(DEFAULT_UI_SCALE),
+            MenuAction::SetUiScale(scale) => self.set_ui_scale(scale),
             MenuAction::ZoomIn => self.adjust_zoom(1.0),
             MenuAction::ZoomOut => self.adjust_zoom(-1.0),
             MenuAction::ResetZoom => {
@@ -2004,6 +2054,9 @@ impl NotepadRsApp {
                 plugin_id,
                 command_id,
             } => self.run_plugin_command_async(&plugin_id, &command_id, ctx),
+            MenuAction::OpenHelp(tab) => {
+                self.help_modal.open_on(tab);
+            }
         }
     }
 
@@ -2101,13 +2154,23 @@ impl NotepadRsApp {
     }
 
     fn sync_theme_and_title(&mut self, ctx: &egui::Context) {
-        if self.applied_dark_mode != Some(self.settings.dark_mode) {
-            ctx.set_theme(if self.settings.dark_mode {
+        let theme = self.settings.resolved_theme();
+        if self.applied_theme != Some(theme) {
+            ctx.set_theme(if theme.is_dark() {
                 egui::Theme::Dark
             } else {
                 egui::Theme::Light
             });
-            self.applied_dark_mode = Some(self.settings.dark_mode);
+            ctx.set_visuals(build_egui_visuals(theme));
+            self.applied_theme = Some(theme);
+        }
+
+        let scale = self.settings.effective_ui_scale();
+        if self.applied_ui_scale_bits != Some(scale.to_bits()) {
+            // Keep NotepadRS's persisted UI Scale & Editor Zoom shortcuts authoritative.
+            ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            ctx.set_zoom_factor(scale);
+            self.applied_ui_scale_bits = Some(scale.to_bits());
         }
 
         let doc = self.active_doc();
@@ -2140,6 +2203,8 @@ impl eframe::App for NotepadRsApp {
             self.execute_menu_action(action, &ctx);
         }
 
+        let palette = ThemePalette::for_theme(self.settings.resolved_theme());
+
         // 2. Multi-Tab Bar (with draggable reordering & split-tab indicator)
         let visible_split_tab = if self.settings.split_view {
             self.split_tab
@@ -2152,7 +2217,7 @@ impl eframe::App for NotepadRsApp {
                     &self.documents,
                     self.active_tab,
                     visible_split_tab,
-                    self.settings.dark_mode,
+                    &palette,
                     &mut self.tab_drag,
                     ui,
                 )
@@ -2186,11 +2251,7 @@ impl eframe::App for NotepadRsApp {
             let doc_title = self.active_doc().title.clone();
             let mut reload_clicked = false;
             let mut keep_clicked = false;
-            let banner_bg = if self.settings.dark_mode {
-                Color32::from_rgb(66, 52, 22)
-            } else {
-                Color32::from_rgb(255, 244, 214)
-            };
+            let banner_bg = palette.banner_bg;
             egui::Panel::top("notepadrs_external_change_banner")
                 .frame(egui::Frame::new().fill(banner_bg).inner_margin(6.0))
                 .show(ui, |ui| {
@@ -2254,12 +2315,14 @@ impl eframe::App for NotepadRsApp {
         let split_view = self.settings.split_view;
         let markdown_preview = self.settings.markdown_preview;
         let font_size = self.settings.font_size;
+        let ui_scale = self.settings.effective_ui_scale();
         let status_action = egui::Panel::bottom("notepadrs_status_bar")
             .show(ui, |ui| {
                 show_status_bar(
                     &self.documents[focused_idx],
                     self.highlighter.languages(),
                     font_size,
+                    ui_scale,
                     sidebar_open,
                     split_view,
                     markdown_preview,
@@ -2280,6 +2343,8 @@ impl eframe::App for NotepadRsApp {
                     self.settings.font_size = DEFAULT_FONT_SIZE;
                     self.mark_session_dirty();
                 }
+                StatusAction::SetUiScale(scale) => self.set_ui_scale(scale),
+                StatusAction::OpenHelp => self.help_modal.open_on(HelpTab::Features),
             }
         }
 
@@ -2363,7 +2428,6 @@ impl eframe::App for NotepadRsApp {
 
         // 6. Left Notes & Folder Sidebar
         if self.settings.show_sidebar {
-            let dark_mode = self.settings.dark_mode;
             let focused_idx = self.focused_doc_idx();
             let sidebar_action = egui::Panel::left("notepadrs_sidebar")
                 .resizable(true)
@@ -2375,7 +2439,7 @@ impl eframe::App for NotepadRsApp {
                         &mut self.sidebar,
                         &self.documents,
                         focused_idx,
-                        dark_mode,
+                        &palette,
                         ui,
                     )
                 })
@@ -2405,7 +2469,6 @@ impl eframe::App for NotepadRsApp {
         // 7. Right Live Markdown Preview Pane (optional)
         if self.settings.markdown_preview {
             let focused_idx = self.focused_doc_idx();
-            let dark_mode = self.settings.dark_mode;
             let font_size = self.settings.font_size;
 
             let mut close_preview = false;
@@ -2435,7 +2498,7 @@ impl eframe::App for NotepadRsApp {
                     show_markdown_preview(
                         &doc.content,
                         &mut self.highlighter,
-                        dark_mode,
+                        &palette,
                         &self.settings.syntax_theme,
                         font_size,
                         ui,
@@ -2460,7 +2523,6 @@ impl eframe::App for NotepadRsApp {
         }
 
         // 8. Right Split View Editor Pane (optional; hidden while Compare / Diff View is active)
-        let dark_mode = self.settings.dark_mode;
         let syntax_theme = self.settings.syntax_theme.clone();
         let font_family = self.settings.font_family.to_egui();
         let word_wrap = self.settings.word_wrap;
@@ -2503,7 +2565,7 @@ impl eframe::App for NotepadRsApp {
                     // Compact pane header bar for selecting right-pane tab, swapping, or closing split
                     ui.horizontal(|ui| {
                         let indicator_color = if right_focused {
-                            Color32::from_rgb(90, 155, 230)
+                            palette.split_accent
                         } else {
                             ui.visuals().weak_text_color()
                         };
@@ -2559,7 +2621,7 @@ impl eframe::App for NotepadRsApp {
                         show_large_file_view(
                             "right",
                             doc,
-                            dark_mode,
+                            &palette,
                             font_family.clone(),
                             show_line_numbers,
                             font_size,
@@ -2573,7 +2635,7 @@ impl eframe::App for NotepadRsApp {
                             "right",
                             doc,
                             &mut self.highlighter,
-                            dark_mode,
+                            &palette,
                             &syntax_theme,
                             font_family.clone(),
                             word_wrap,
@@ -2633,7 +2695,7 @@ impl eframe::App for NotepadRsApp {
                         ui,
                         &mut self.diff_view,
                         &self.documents,
-                        dark_mode,
+                        &palette,
                         font_size,
                         font_family,
                     );
@@ -2649,7 +2711,7 @@ impl eframe::App for NotepadRsApp {
                     Some(show_large_file_view(
                         "left",
                         doc,
-                        dark_mode,
+                        &palette,
                         font_family,
                         show_line_numbers,
                         font_size,
@@ -2663,7 +2725,7 @@ impl eframe::App for NotepadRsApp {
                         "left",
                         doc,
                         &mut self.highlighter,
-                        dark_mode,
+                        &palette,
                         &syntax_theme,
                         font_family,
                         word_wrap,
@@ -2729,7 +2791,7 @@ impl eframe::App for NotepadRsApp {
         if let Some(pm_action) = show_plugin_manager(
             &mut self.plugin_manager_ui,
             &self.plugin_manager,
-            self.settings.dark_mode,
+            &palette,
             &ctx,
         ) {
             match pm_action {
@@ -2794,6 +2856,7 @@ impl eframe::App for NotepadRsApp {
                 self.mark_session_dirty();
             }
         }
+        show_help_modal(&mut self.help_modal, &palette, &ctx);
         self.show_goto_line_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
 

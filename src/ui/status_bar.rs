@@ -12,6 +12,8 @@ pub enum StatusAction {
     ToggleSplitView,
     ToggleMarkdownPreview,
     ResetZoom,
+    SetUiScale(f32),
+    OpenHelp,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -19,6 +21,7 @@ pub fn show_status_bar(
     doc: &Document,
     languages: &[String],
     font_size: f32,
+    ui_scale: f32,
     show_sidebar: bool,
     split_view: bool,
     markdown_preview: bool,
@@ -28,6 +31,7 @@ pub fn show_status_bar(
     let mut action = None;
     let stats = doc.stats();
     let zoom_pct = ((font_size / 14.0) * 100.0).round() as u32;
+    let ui_scale_pct = (ui_scale * 100.0).round() as u32;
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -35,21 +39,25 @@ pub fn show_status_bar(
         // Left: quick layout toggles + clickable Language selector + transient notice
         if ui
             .selectable_label(show_sidebar, RichText::new("Sidebar").size(11.5))
-            .on_hover_text("Toggle Notes Sidebar (Ctrl+B)")
+            .on_hover_text(
+                "Toggle Notes Explorer (Ctrl+B) — browse open scratchpads & a workspace folder",
+            )
             .clicked()
         {
             action = Some(StatusAction::ToggleSidebar);
         }
         if ui
             .selectable_label(split_view, RichText::new("Split").size(11.5))
-            .on_hover_text("Toggle Split View (Ctrl+\\)")
+            .on_hover_text("Toggle Split View (Ctrl+\\) — edit two documents side by side")
             .clicked()
         {
             action = Some(StatusAction::ToggleSplitView);
         }
         if ui
             .selectable_label(markdown_preview, RichText::new("Preview").size(11.5))
-            .on_hover_text("Toggle Markdown Preview (Ctrl+Shift+M)")
+            .on_hover_text(
+                "Toggle Live Markdown Preview (Ctrl+Shift+M) — rendered GFM with clickable checkboxes",
+            )
             .clicked()
         {
             action = Some(StatusAction::ToggleMarkdownPreview);
@@ -68,7 +76,9 @@ pub fn show_status_bar(
                         }
                     }
                 });
-        });
+        })
+        .response
+        .on_hover_text("Syntax highlighting language for the active tab (click to change)");
 
         if let Some(msg) = notice {
             ui.separator();
@@ -81,14 +91,39 @@ pub fn show_status_bar(
 
         // Right-aligned classic Notepad++ metrics & clickable mode indicators
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            if ui
+                .add(egui::Button::new(RichText::new("?").strong().size(12.0)).frame(false))
+                .on_hover_text("Help & Quick Guide (F1) — feature overview & keyboard shortcuts")
+                .clicked()
+            {
+                action = Some(StatusAction::OpenHelp);
+            }
+
+            ui.separator();
+
+            ui.menu_button(RichText::new(format!("UI {ui_scale_pct}%")).size(12.0), |ui| {
+                for &preset in &[0.85f32, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0] {
+                    let pct = (preset * 100.0).round() as u32;
+                    let is_sel = ui_scale_pct == pct;
+                    if ui.selectable_label(is_sel, format!("{pct}%")).clicked() {
+                        action = Some(StatusAction::SetUiScale(preset));
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Global UI Scale (Ctrl+Shift+= / - / 0) — click to pick a preset");
+
+            ui.separator();
 
             if ui
                 .add(
                     egui::Button::new(RichText::new(format!("{zoom_pct}%")).size(12.0))
                         .frame(false),
                 )
-                .on_hover_text("Click to reset zoom (Ctrl+0)")
+                .on_hover_text("Editor font zoom — click to reset to 100% (Ctrl+0)")
                 .clicked()
             {
                 action = Some(StatusAction::ResetZoom);
@@ -106,7 +141,9 @@ pub fn show_status_bar(
                         ui.close();
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Character encoding for saving this file (click to change)");
 
             ui.separator();
 
@@ -120,7 +157,9 @@ pub fn show_status_bar(
                         ui.close();
                     }
                 }
-            });
+            })
+            .response
+            .on_hover_text("Line ending style (LF / CRLF / CR) — click to convert");
 
             ui.separator();
 

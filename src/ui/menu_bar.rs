@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use egui::Ui;
 
 use crate::document::{LineEnding, TextEncoding};
+use crate::session::AppTheme;
+use crate::ui::help_modal::HelpTab;
 use crate::ui::NotepadRsApp;
 
 /// Actions triggered from the top menu bar so mutations happen cleanly after menu rendering.
@@ -53,7 +55,12 @@ pub enum MenuAction {
     ToggleWordWrap,
     ToggleLineNumbers,
     ToggleShowWhitespace,
-    ToggleDarkMode,
+    SetTheme(AppTheme),
+    CycleTheme,
+    UiScaleUp,
+    UiScaleDown,
+    UiScaleReset,
+    SetUiScale(f32),
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -66,6 +73,7 @@ pub enum MenuAction {
         plugin_id: String,
         command_id: String,
     },
+    OpenHelp(HelpTab),
 }
 
 pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> {
@@ -77,7 +85,8 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
     let word_wrap = app.settings.word_wrap;
     let show_line_numbers = app.settings.show_line_numbers;
     let show_whitespace = app.settings.show_whitespace;
-    let dark_mode = app.settings.dark_mode;
+    let active_theme = app.settings.resolved_theme();
+    let ui_scale = app.settings.effective_ui_scale();
     let show_sidebar = app.settings.show_sidebar;
     let split_view = app.settings.split_view;
     let markdown_preview = app.settings.markdown_preview;
@@ -389,25 +398,40 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
 
         ui.menu_button("View", |ui| {
             let mut sb = show_sidebar;
-            if ui.checkbox(&mut sb, "Notes Sidebar (Ctrl+B)").changed() {
+            if ui
+                .checkbox(&mut sb, "Notes Explorer (Ctrl+B)")
+                .on_hover_text(
+                    "Show/hide the left sidebar with Open Notes (scratchpads) and Workspace Folder browser",
+                )
+                .changed()
+            {
                 action = Some(MenuAction::ToggleSidebar);
                 ui.close();
             }
             let mut split = split_view;
-            if ui.checkbox(&mut split, "Split View (Ctrl+\\)").changed() {
+            if ui
+                .checkbox(&mut split, "Split View (Ctrl+\\)")
+                .on_hover_text("View and edit two documents side by side")
+                .changed()
+            {
                 action = Some(MenuAction::ToggleSplitView);
                 ui.close();
             }
             let mut preview = markdown_preview;
             if ui
                 .checkbox(&mut preview, "Markdown Preview (Ctrl+Shift+M)")
+                .on_hover_text("Live rendered GitHub-Flavored Markdown preview beside the editor")
                 .changed()
             {
                 action = Some(MenuAction::ToggleMarkdownPreview);
                 ui.close();
             }
             let mut diag = app.diagnostics.open;
-            if ui.checkbox(&mut diag, "Diagnostics Panel").changed() {
+            if ui
+                .checkbox(&mut diag, "Diagnostics Panel")
+                .on_hover_text("Show warnings, errors, and info diagnostics emitted by plugins")
+                .changed()
+            {
                 action = Some(MenuAction::ToggleDiagnostics);
                 ui.close();
             }
@@ -427,28 +451,75 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                 action = Some(MenuAction::ToggleShowWhitespace);
                 ui.close();
             }
-            let mut dark = dark_mode;
-            if ui.checkbox(&mut dark, "Dark Theme").changed() {
-                action = Some(MenuAction::ToggleDarkMode);
-                ui.close();
-            }
+            ui.separator();
+
+            ui.menu_button(format!("Theme ({})", active_theme.short_label()), |ui| {
+                for &theme in AppTheme::ALL {
+                    if ui
+                        .selectable_label(active_theme == theme, theme.label())
+                        .clicked()
+                    {
+                        action = Some(MenuAction::SetTheme(theme));
+                        ui.close();
+                    }
+                }
+            });
+
+            let ui_scale_pct = (ui_scale * 100.0).round() as u32;
+            ui.menu_button(format!("UI Scale ({ui_scale_pct}%)"), |ui| {
+                if ui
+                    .add(egui::Button::new("Scale Up (+10%)").shortcut_text("Ctrl+Shift+="))
+                    .clicked()
+                {
+                    action = Some(MenuAction::UiScaleUp);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Scale Down (-10%)").shortcut_text("Ctrl+Shift+-"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::UiScaleDown);
+                    ui.close();
+                }
+                if ui
+                    .add(egui::Button::new("Reset UI Scale (100%)").shortcut_text("Ctrl+Shift+0"))
+                    .clicked()
+                {
+                    action = Some(MenuAction::UiScaleReset);
+                    ui.close();
+                }
+                ui.separator();
+                for &preset in &[0.85f32, 1.0, 1.15, 1.25, 1.5, 1.75, 2.0] {
+                    let pct = (preset * 100.0).round() as u32;
+                    if ui
+                        .selectable_label(ui_scale_pct == pct, format!("{pct}%"))
+                        .clicked()
+                    {
+                        action = Some(MenuAction::SetUiScale(preset));
+                        ui.close();
+                    }
+                }
+            });
+
             ui.separator();
             if ui
-                .add(egui::Button::new("Zoom In").shortcut_text("Ctrl++"))
+                .add(egui::Button::new("Editor Zoom In").shortcut_text("Ctrl++"))
+                .on_hover_text("Increase editor document font size only")
                 .clicked()
             {
                 action = Some(MenuAction::ZoomIn);
                 ui.close();
             }
             if ui
-                .add(egui::Button::new("Zoom Out").shortcut_text("Ctrl+-"))
+                .add(egui::Button::new("Editor Zoom Out").shortcut_text("Ctrl+-"))
+                .on_hover_text("Decrease editor document font size only")
                 .clicked()
             {
                 action = Some(MenuAction::ZoomOut);
                 ui.close();
             }
             if ui
-                .add(egui::Button::new("Restore Default Zoom").shortcut_text("Ctrl+0"))
+                .add(egui::Button::new("Restore Editor Zoom").shortcut_text("Ctrl+0"))
                 .clicked()
             {
                 action = Some(MenuAction::ResetZoom);
@@ -492,6 +563,9 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
         ui.menu_button(plugins_label, |ui| {
             if ui
                 .add(egui::Button::new("Plugin Manager...").shortcut_text("Ctrl+Shift+X"))
+                .on_hover_text(
+                    "Install, review capabilities, approve, or run sandboxed WebAssembly plugins",
+                )
                 .clicked()
             {
                 action = Some(MenuAction::OpenPluginManager);
@@ -525,6 +599,26 @@ pub fn show_menu_bar(app: &mut NotepadRsApp, ui: &mut Ui) -> Option<MenuAction> 
                         });
                     }
                 }
+            }
+        });
+
+        ui.menu_button("Help", |ui| {
+            if ui
+                .add(egui::Button::new("Quick Guide & Feature Tour").shortcut_text("F1"))
+                .on_hover_text("Explains Notes Explorer, Split View, Themes, UI Scale, and Plugins")
+                .clicked()
+            {
+                action = Some(MenuAction::OpenHelp(HelpTab::Features));
+                ui.close();
+            }
+            if ui.button("Keyboard Shortcuts").clicked() {
+                action = Some(MenuAction::OpenHelp(HelpTab::Shortcuts));
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("About NotepadRS & Security").clicked() {
+                action = Some(MenuAction::OpenHelp(HelpTab::About));
+                ui.close();
             }
         });
     });

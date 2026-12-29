@@ -1,6 +1,6 @@
 use egui::{ComboBox, RichText, Slider};
 
-use crate::session::{AppSettings, EditorFontFamily};
+use crate::session::{AppSettings, AppTheme, EditorFontFamily, MAX_UI_SCALE, MIN_UI_SCALE};
 
 /// Shows the Preferences modal (`Ctrl+,`). Returns `true` if any setting changed.
 pub fn show_preferences_modal(
@@ -20,7 +20,7 @@ pub fn show_preferences_modal(
     egui::Window::new("Preferences")
         .collapsible(false)
         .resizable(false)
-        .default_width(440.0)
+        .default_width(470.0)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .open(&mut keep_open)
         .show(ctx, |ui| {
@@ -68,18 +68,66 @@ pub fn show_preferences_modal(
 
             ui.separator();
 
-            ui.label(RichText::new("Appearance & Editor").strong().size(13.0));
+            ui.label(RichText::new("Appearance & Scaling").strong().size(13.0));
             egui::Grid::new("prefs_appearance_grid")
                 .num_columns(2)
                 .spacing([14.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("UI Theme:");
-                    if ui.checkbox(&mut settings.dark_mode, "Dark Theme").changed() {
-                        changed = true;
-                    }
+                    let current_theme = settings.resolved_theme();
+                    ui.label("UI Theme:")
+                        .on_hover_text("Controls window, menu, tab bar, sidebar, and editor canvas colors");
+                    ComboBox::from_id_salt("prefs_ui_theme")
+                        .selected_text(current_theme.label())
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for &theme in AppTheme::ALL {
+                                if ui
+                                    .selectable_label(current_theme == theme, theme.label())
+                                    .clicked()
+                                {
+                                    settings.set_theme(theme);
+                                    changed = true;
+                                }
+                            }
+                        });
                     ui.end_row();
 
-                    ui.label("Syntax Theme:");
+                    ui.label("UI Scale:")
+                        .on_hover_text(
+                            "Scales the entire interface (menus, tabs, sidebar, dialogs, and editor). Shortcuts: Ctrl+Shift+= / - / 0",
+                        );
+                    ui.vertical(|ui| {
+                        let mut pct = (settings.effective_ui_scale() * 100.0).round() as u32;
+                        let min_pct = (MIN_UI_SCALE * 100.0).round() as u32;
+                        let max_pct = (MAX_UI_SCALE * 100.0).round() as u32;
+                        if ui
+                            .add(
+                                Slider::new(&mut pct, min_pct..=max_pct)
+                                    .step_by(5.0)
+                                    .suffix("%"),
+                            )
+                            .changed()
+                        {
+                            settings.ui_scale = (pct as f32 / 100.0).clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+                            changed = true;
+                        }
+                        ui.horizontal(|ui| {
+                            for preset_pct in [85u32, 100, 115, 125, 150, 175] {
+                                let is_cur = pct == preset_pct;
+                                if ui
+                                    .selectable_label(is_cur, format!("{preset_pct}%"))
+                                    .clicked()
+                                {
+                                    settings.ui_scale = preset_pct as f32 / 100.0;
+                                    changed = true;
+                                }
+                            }
+                        });
+                    });
+                    ui.end_row();
+
+                    ui.label("Syntax Theme:")
+                        .on_hover_text("Color palette for source-code syntax tokens ('Auto' matches light/dark polarity)");
                     ComboBox::from_id_salt("prefs_syntax_theme")
                         .selected_text(&settings.syntax_theme)
                         .width(220.0)
@@ -111,7 +159,8 @@ pub fn show_preferences_modal(
                     });
                     ui.end_row();
 
-                    ui.label("Font Size:");
+                    ui.label("Editor Font Size:")
+                        .on_hover_text("Adjusts document text size independently from global UI Scale (Ctrl++ / Ctrl+- / Ctrl+0)");
                     let mut size = settings.font_size.clamp(9.0, 36.0);
                     if ui
                         .add(

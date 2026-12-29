@@ -9,6 +9,7 @@ use crate::document::{
 };
 use crate::search::SearchMatch;
 use crate::syntax::SyntaxHighlighter;
+use crate::ui::theme::ThemePalette;
 
 pub struct EditorRenderResult {
     pub text_changed: bool,
@@ -26,7 +27,7 @@ pub fn show_editor(
     pane_id: &'static str,
     doc: &mut Document,
     highlighter: &mut SyntaxHighlighter,
-    dark_mode: bool,
+    palette: &ThemePalette,
     syntax_theme: &str,
     font_family: FontFamily,
     word_wrap: bool,
@@ -40,6 +41,7 @@ pub fn show_editor(
     pending_cursor_select: &mut Option<(usize, usize)>,
     ui: &mut Ui,
 ) -> EditorRenderResult {
+    let dark_mode = palette.is_dark();
     let edit_id = editor_widget_id(pane_id, doc.id);
     let effective_tab_width = tab_width.clamp(1, 16);
 
@@ -161,32 +163,12 @@ pub fn show_editor(
         0.0
     };
 
-    let gutter_bg = if dark_mode {
-        Color32::from_rgb(28, 31, 38)
-    } else {
-        Color32::from_rgb(242, 244, 248)
-    };
-    let gutter_border = if dark_mode {
-        Color32::from_rgb(48, 53, 64)
-    } else {
-        Color32::from_rgb(214, 218, 226)
-    };
-    let gutter_text_color = if dark_mode {
-        Color32::from_rgb(112, 120, 138)
-    } else {
-        Color32::from_rgb(130, 138, 152)
-    };
-    let gutter_active_text_color = if dark_mode {
-        Color32::from_rgb(225, 230, 240)
-    } else {
-        Color32::from_rgb(35, 42, 54)
-    };
-    let gutter_active_bg = if dark_mode {
-        Color32::from_rgb(42, 47, 58)
-    } else {
-        Color32::from_rgb(226, 232, 242)
-    };
-    let bookmark_color = Color32::from_rgb(76, 154, 240);
+    let gutter_bg = palette.gutter_bg;
+    let gutter_border = palette.gutter_border;
+    let gutter_text_color = palette.gutter_text;
+    let gutter_active_text_color = palette.gutter_active_text;
+    let gutter_active_bg = palette.gutter_active_bg;
+    let bookmark_color = palette.bookmark;
 
     let available_height = ui.available_height();
     let available_width = ui.available_width();

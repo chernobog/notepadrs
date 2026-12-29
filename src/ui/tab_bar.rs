@@ -1,6 +1,7 @@
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 
 use crate::document::Document;
+use crate::ui::theme::ThemePalette;
 
 /// Tracks active pointer drag-to-reorder state across frames.
 #[derive(Debug, Default)]
@@ -25,43 +26,19 @@ pub fn show_tab_bar(
     documents: &[Document],
     active_tab: usize,
     split_tab: Option<usize>,
-    dark_mode: bool,
+    palette: &ThemePalette,
     drag_state: &mut TabDragState,
     ui: &mut Ui,
 ) -> Option<TabAction> {
     let mut action = None;
 
-    let active_bg = if dark_mode {
-        Color32::from_rgb(38, 42, 52)
-    } else {
-        Color32::from_rgb(255, 255, 255)
-    };
-    let inactive_bg = if dark_mode {
-        Color32::from_rgb(26, 29, 36)
-    } else {
-        Color32::from_rgb(232, 235, 240)
-    };
-    let dragging_bg = if dark_mode {
-        Color32::from_rgb(52, 60, 76)
-    } else {
-        Color32::from_rgb(218, 228, 244)
-    };
-    let accent_color = if dark_mode {
-        Color32::from_rgb(92, 184, 116)
-    } else {
-        Color32::from_rgb(46, 139, 87)
-    };
-    let split_accent_color = if dark_mode {
-        Color32::from_rgb(90, 155, 230)
-    } else {
-        Color32::from_rgb(45, 115, 200)
-    };
+    let active_bg = palette.tab_active_bg;
+    let inactive_bg = palette.tab_inactive_bg;
+    let dragging_bg = palette.tab_dragging_bg;
+    let accent_color = palette.accent;
+    let split_accent_color = palette.split_accent;
     let dirty_dot_color = Color32::from_rgb(228, 92, 82);
-    let border_color = if dark_mode {
-        Color32::from_rgb(56, 62, 74)
-    } else {
-        Color32::from_rgb(198, 204, 214)
-    };
+    let border_color = palette.tab_border;
 
     let mut tab_rects: Vec<Rect> = Vec::with_capacity(documents.len());
 

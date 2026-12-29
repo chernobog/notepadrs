@@ -3,6 +3,7 @@ use egui::{Color32, CornerRadius, FontId, Frame, Margin, RichText, Stroke, TextF
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::syntax::SyntaxHighlighter;
+use crate::ui::theme::ThemePalette;
 
 /// Actions returned from interactive Markdown preview elements.
 #[derive(Debug, Clone)]
@@ -15,12 +16,13 @@ pub enum MarkdownPreviewAction {
 pub fn show_markdown_preview(
     markdown: &str,
     highlighter: &mut SyntaxHighlighter,
-    dark_mode: bool,
+    palette: &ThemePalette,
     syntax_theme: &str,
     base_font_size: f32,
     ui: &mut Ui,
 ) -> Option<MarkdownPreviewAction> {
     let mut action = None;
+    let dark_mode = palette.is_dark();
 
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -28,41 +30,17 @@ pub fn show_markdown_preview(
         | Options::ENABLE_SMART_PUNCTUATION;
     let parser = Parser::new_ext(markdown, options);
 
-    let text_color = if dark_mode {
-        Color32::from_rgb(224, 228, 236)
-    } else {
-        Color32::from_rgb(32, 36, 44)
-    };
+    let text_color = palette.editor_text;
     let heading_color = if dark_mode {
         Color32::from_rgb(245, 248, 255)
     } else {
         Color32::from_rgb(18, 24, 34)
     };
-    let link_color = if dark_mode {
-        Color32::from_rgb(110, 178, 250)
-    } else {
-        Color32::from_rgb(24, 102, 198)
-    };
-    let code_bg = if dark_mode {
-        Color32::from_rgb(36, 41, 52)
-    } else {
-        Color32::from_rgb(238, 241, 247)
-    };
-    let code_border = if dark_mode {
-        Color32::from_rgb(58, 65, 80)
-    } else {
-        Color32::from_rgb(210, 215, 225)
-    };
-    let quote_bg = if dark_mode {
-        Color32::from_rgba_unmultiplied(80, 105, 145, 28)
-    } else {
-        Color32::from_rgb(244, 247, 252)
-    };
-    let quote_bar = if dark_mode {
-        Color32::from_rgb(92, 168, 128)
-    } else {
-        Color32::from_rgb(46, 139, 87)
-    };
+    let link_color = ui.visuals().hyperlink_color;
+    let code_bg = palette.card_bg;
+    let code_border = palette.card_border;
+    let quote_bg = palette.quote_bg;
+    let quote_bar = palette.quote_bar;
 
     egui::ScrollArea::vertical()
         .id_salt("notepadrs_markdown_preview_scroll")

@@ -77,7 +77,7 @@ fn count_available_updates(manager: &PluginManager) -> usize {
 pub fn show_plugin_manager(
     ui_state: &mut PluginManagerUiState,
     manager: &PluginManager,
-    dark_mode: bool,
+    palette: &crate::ui::theme::ThemePalette,
     ctx: &egui::Context,
 ) -> Option<PluginManagerAction> {
     if !ui_state.open {
@@ -87,17 +87,10 @@ pub fn show_plugin_manager(
     let mut action = None;
     let mut keep_open = ui_state.open;
     let updates_available = count_available_updates(manager);
+    let dark_mode = palette.is_dark();
 
-    let card_bg = if dark_mode {
-        Color32::from_rgb(32, 36, 45)
-    } else {
-        Color32::from_rgb(246, 248, 252)
-    };
-    let card_border = if dark_mode {
-        Color32::from_rgb(56, 62, 76)
-    } else {
-        Color32::from_rgb(208, 214, 224)
-    };
+    let card_bg = palette.card_bg;
+    let card_border = palette.card_border;
 
     egui::Window::new("Plugin Manager (Sandboxed WASM)")
         .collapsible(false)

@@ -37,6 +37,58 @@ impl EditorFontFamily {
     }
 }
 
+/// Application-wide visual theme controlling window chrome, panels, gutters, and accents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AppTheme {
+    Light,
+    #[default]
+    Dark,
+    PureBlack,
+    AbyssBlue,
+}
+
+impl AppTheme {
+    pub const ALL: &'static [Self] = &[Self::Light, Self::Dark, Self::PureBlack, Self::AbyssBlue];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::PureBlack => "Pure Black (OLED)",
+            Self::AbyssBlue => "Dark Blue Abyss",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+            Self::PureBlack => "Pure Black",
+            Self::AbyssBlue => "Abyss Blue",
+        }
+    }
+
+    /// Returns `true` for any dark-surface theme (used for syntax highlighting polarity and high-contrast badges).
+    pub fn is_dark(self) -> bool {
+        !matches!(self, Self::Light)
+    }
+
+    /// Cycles through the available themes in order.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::PureBlack,
+            Self::PureBlack => Self::AbyssBlue,
+            Self::AbyssBlue => Self::Light,
+        }
+    }
+}
+
+/// Supported global UI zoom/scale bounds (`75%` to `200%`).
+pub const MIN_UI_SCALE: f32 = 0.75;
+pub const MAX_UI_SCALE: f32 = 2.0;
+pub const DEFAULT_UI_SCALE: f32 = 1.0;
+
 /// Maximum number of recent file paths persisted in `session.json`.
 pub const MAX_RECENT_FILES: usize = 15;
 
@@ -46,6 +98,8 @@ pub const MAX_RECENT_FILES: usize = 15;
 pub struct AppSettings {
     pub word_wrap: bool,
     pub dark_mode: bool,
+    pub theme: Option<AppTheme>,
+    pub ui_scale: f32,
     pub font_size: f32,
     pub show_line_numbers: bool,
     pub show_sidebar: bool,
@@ -65,6 +119,8 @@ impl Default for AppSettings {
         Self {
             word_wrap: false,
             dark_mode: true,
+            theme: None,
+            ui_scale: DEFAULT_UI_SCALE,
             font_size: 14.0,
             show_line_numbers: true,
             show_sidebar: false,
@@ -82,6 +138,30 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Returns the active `AppTheme`, migrating legacy `dark_mode`-only session files smoothly.
+    pub fn resolved_theme(&self) -> AppTheme {
+        self.theme.unwrap_or(if self.dark_mode {
+            AppTheme::Dark
+        } else {
+            AppTheme::Light
+        })
+    }
+
+    /// Updates both `theme` and legacy `dark_mode` together.
+    pub fn set_theme(&mut self, theme: AppTheme) {
+        self.theme = Some(theme);
+        self.dark_mode = theme.is_dark();
+    }
+
+    /// Returns a finite, clamped UI scale factor (`0.75..=2.0`).
+    pub fn effective_ui_scale(&self) -> f32 {
+        if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE)
+        } else {
+            DEFAULT_UI_SCALE
+        }
+    }
+
     /// Adds a path to the front of `recent_files`, deduplicating and capping at `MAX_RECENT_FILES`.
     pub fn record_recent_file(&mut self, path: PathBuf) {
         if !is_safe_recent_path(&path) {
@@ -94,6 +174,16 @@ impl AppSettings {
 
     /// Removes invalid or over-limit entries after deserializing from disk.
     pub fn sanitize(&mut self) {
+        let resolved = self.resolved_theme();
+        self.theme = Some(resolved);
+        self.dark_mode = resolved.is_dark();
+        self.ui_scale = self.effective_ui_scale();
+        if !self.font_size.is_finite() {
+            self.font_size = 14.0;
+        } else {
+            self.font_size = self.font_size.clamp(9.0, 36.0);
+        }
+
         self.recent_files.retain(|p| is_safe_recent_path(p));
         let mut deduped = Vec::with_capacity(self.recent_files.len().min(MAX_RECENT_FILES));
         for path in self.recent_files.drain(..) {
@@ -444,5 +534,45 @@ mod tests {
         }"#;
         fs::write(store.session_file(), malicious_session).unwrap();
         assert!(store.load().is_none());
+    }
+
+    #[test]
+    fn theme_and_ui_scale_sanitize_and_migrate_cleanly() {
+        // Legacy session JSON with only `dark_mode: false` migrates to Light.
+        let mut legacy_light: AppSettings =
+            serde_json::from_str(r#"{"dark_mode": false}"#).unwrap();
+        legacy_light.sanitize();
+        assert_eq!(legacy_light.resolved_theme(), AppTheme::Light);
+        assert!(!legacy_light.dark_mode);
+        assert_eq!(legacy_light.effective_ui_scale(), DEFAULT_UI_SCALE);
+
+        // New themes (PureBlack, AbyssBlue) round-trip and keep dark_mode = true.
+        for theme in [AppTheme::PureBlack, AppTheme::AbyssBlue] {
+            let mut s = AppSettings::default();
+            s.set_theme(theme);
+            s.ui_scale = 1.35;
+            let json = serde_json::to_string(&s).unwrap();
+            let mut parsed: AppSettings = serde_json::from_str(&json).unwrap();
+            parsed.sanitize();
+            assert_eq!(parsed.resolved_theme(), theme);
+            assert!(parsed.dark_mode);
+            assert!((parsed.effective_ui_scale() - 1.35).abs() < 1e-6);
+        }
+
+        // Out-of-range / NaN UI scale values are clamped safely.
+        let mut bad = AppSettings {
+            ui_scale: f32::NAN,
+            ..Default::default()
+        };
+        bad.sanitize();
+        assert_eq!(bad.ui_scale, DEFAULT_UI_SCALE);
+
+        bad.ui_scale = 99.0;
+        bad.sanitize();
+        assert_eq!(bad.ui_scale, MAX_UI_SCALE);
+
+        bad.ui_scale = 0.1;
+        bad.sanitize();
+        assert_eq!(bad.ui_scale, MIN_UI_SCALE);
     }
 }

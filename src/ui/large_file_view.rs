@@ -7,6 +7,7 @@ use egui::{
 use crate::document::Document;
 use crate::search::SearchMatch;
 use crate::ui::editor::EditorRenderResult;
+use crate::ui::theme::ThemePalette;
 
 /// Files at or above this byte size open in the instant O(log N) read-only Virtualized Viewer
 /// by default so multi-megabyte logs never stall egui's TextEdit galley layout.
@@ -21,7 +22,7 @@ pub fn should_use_large_file_view(doc: &Document) -> bool {
 pub fn show_large_file_view(
     pane_id: &'static str,
     doc: &mut Document,
-    dark_mode: bool,
+    palette: &ThemePalette,
     font_family: FontFamily,
     show_line_numbers: bool,
     font_size: f32,
@@ -53,48 +54,29 @@ pub fn show_large_file_view(
         target_scroll_line_0 = Some(line_1based.saturating_sub(1));
     }
 
-    let (
-        banner_bg,
-        banner_border,
-        gutter_bg,
-        gutter_border,
-        gutter_text,
-        gutter_active_bg,
-        gutter_active_text,
-        code_text,
-        active_row_bg,
-        match_bg,
-        active_match_bg,
-    ) = if dark_mode {
+    let dark_mode = palette.is_dark();
+    let banner_bg = palette.card_bg;
+    let banner_border = palette.card_border;
+    let gutter_bg = palette.gutter_bg;
+    let gutter_border = palette.gutter_border;
+    let gutter_text = palette.gutter_text;
+    let gutter_active_bg = palette.gutter_active_bg;
+    let gutter_active_text = palette.gutter_active_text;
+    let code_text = palette.editor_text;
+    let (active_row_bg, match_bg, active_match_bg) = if dark_mode {
         (
-            Color32::from_rgb(38, 44, 58),
-            Color32::from_rgb(66, 76, 98),
-            Color32::from_rgb(28, 31, 38),
-            Color32::from_rgb(48, 53, 64),
-            Color32::from_rgb(112, 120, 138),
-            Color32::from_rgb(42, 47, 58),
-            Color32::from_rgb(225, 230, 240),
-            Color32::from_rgb(220, 224, 232),
             Color32::from_rgba_unmultiplied(70, 92, 128, 38),
             Color32::from_rgba_unmultiplied(245, 195, 65, 95),
             Color32::from_rgba_unmultiplied(255, 145, 45, 165),
         )
     } else {
         (
-            Color32::from_rgb(232, 240, 252),
-            Color32::from_rgb(184, 202, 232),
-            Color32::from_rgb(242, 244, 248),
-            Color32::from_rgb(214, 218, 226),
-            Color32::from_rgb(130, 138, 152),
-            Color32::from_rgb(226, 232, 242),
-            Color32::from_rgb(35, 42, 54),
-            Color32::from_rgb(30, 34, 42),
             Color32::from_rgba_unmultiplied(59, 130, 246, 24),
             Color32::from_rgb(255, 234, 138),
             Color32::from_rgb(255, 184, 77),
         )
     };
-    let bookmark_color = Color32::from_rgb(76, 154, 240);
+    let bookmark_color = palette.bookmark;
 
     // Top info strip with one-click Full Editor override
     let size_mb = doc.content.len() as f64 / (1024.0 * 1024.0);

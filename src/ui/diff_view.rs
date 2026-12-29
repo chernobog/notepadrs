@@ -194,48 +194,31 @@ pub fn show_diff_view(
     ui: &mut egui::Ui,
     state: &mut DiffViewState,
     documents: &[Document],
-    dark_mode: bool,
+    palette: &crate::ui::theme::ThemePalette,
     font_size: f32,
     font_family: egui::FontFamily,
 ) {
     ensure_report(state, documents);
 
-    let (
-        header_bg,
-        border_col,
-        gutter_bg,
-        gutter_text,
-        code_text,
-        added_bg,
-        removed_bg,
-        changed_bg,
-        empty_bg,
-        hunk_accent,
-    ) = if dark_mode {
+    let dark_mode = palette.is_dark();
+    let header_bg = palette.card_bg;
+    let border_col = palette.tab_border;
+    let gutter_bg = palette.gutter_bg;
+    let gutter_text = palette.gutter_text;
+    let code_text = palette.editor_text;
+    let empty_bg = palette.editor_bg;
+    let hunk_accent = palette.split_accent;
+    let (added_bg, removed_bg, changed_bg) = if dark_mode {
         (
-            Color32::from_rgb(33, 37, 45),
-            Color32::from_rgb(56, 62, 74),
-            Color32::from_rgb(26, 29, 36),
-            Color32::from_rgb(130, 140, 158),
-            Color32::from_rgb(225, 229, 236),
             Color32::from_rgb(24, 62, 36),
             Color32::from_rgb(74, 28, 32),
             Color32::from_rgb(76, 56, 22),
-            Color32::from_rgb(22, 24, 30),
-            Color32::from_rgb(96, 165, 250),
         )
     } else {
         (
-            Color32::from_rgb(238, 241, 246),
-            Color32::from_rgb(206, 212, 222),
-            Color32::from_rgb(245, 247, 250),
-            Color32::from_rgb(115, 122, 134),
-            Color32::from_rgb(30, 34, 42),
             Color32::from_rgb(218, 246, 224),
             Color32::from_rgb(252, 224, 224),
             Color32::from_rgb(254, 242, 204),
-            Color32::from_rgb(242, 244, 247),
-            Color32::from_rgb(37, 99, 235),
         )
     };
 
